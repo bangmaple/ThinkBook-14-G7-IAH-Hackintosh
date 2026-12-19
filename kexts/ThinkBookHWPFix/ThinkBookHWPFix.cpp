@@ -46,6 +46,20 @@
 //    battery <= 45 C, >= 10.5 V; raise-only above the firmware's DC value, capped by a battery current budget
 //    (hphwp_dc_imax, default 10.7 A = what HP's own 80 W allows near empty) and by 120 W (HP's AC value). Restores
 //    the firmware value when a guard trips or it is turned off; leaves PL4 alone on AC. Off by default.
+//  * 1.1.9-hp (kext-audit 2026-12-16): sleep quiesce + slower idle polling for S0ix.
+//    (a) The 30 s PL enforcer and the 5 s DC_PL4 thread_call kept firing through system sleep (Deep Idle / S0ix), each
+//        one a CPU wake (DC tick also walked the IORegistry for AppleSmartBattery). Now a root-domain general-interest
+//        notifier cancels both on kIOMessageSystemWillSleep and re-arms them on kIOMessageSystemWillPowerOn /
+//        HasPoweredOn (PL enforcer 2 s after wake, so firmware _WAK RAPL rewrites are undone sooner than before).
+//    (b) DC_PL4 tick: 5 s only while our raised value is applied on battery; otherwise 15 s (was always 5 s, also on AC).
+//    (c) AppleSmartBattery service looked up once and cached (was getMatchingServices every tick).
+//    Kill switch: boot-arg -hphwpnosleepq = 1.1.8 timer behaviour (no notifier, 5 s DC tick, no cache).
+//    (d) OPT-IN boot-arg hphwp_xcpmoff=1 (idea from watchthelight-labs/WTLLegionCpuPower, done without its 1 s tick and
+//        mp_rendezvous): clear _xcpm_hwp_enabled so XCPM stops rewriting IA32_HWP_REQUEST on every p-state step (measured
+//        ~5,200 hook calls/s, ~2,900 EPP re-writes/s with arlhwp_epp=32). Each core, on its own next xcpm_set_pstate
+//        call, gets one request: min kept, max = HWP highest, desired 0 (autonomous), EPP = epp_override (or kept),
+//        bit 42 clear. Afterwards one rdmsr per call; rewrite only if something else changed 0x774. XCPM per-core
+//        caps (LPM/thermal) no longer apply - PL1/PL2/PROCHOT/TjMax still do. Default off.
 //  * boot-arg arlhwp_epp=<0..255> = initial EPP override (default -1 = keep XCPM/CPUFriend EPP).
 //
 
@@ -57,6 +71,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/libkern.h>
 #include <sys/sysctl.h>
 #include <kern/thread_call.h>
@@ -122,6 +138,8 @@ static volatile uint64_t gPkgFixes    = 0;
 static volatile uint32_t gHooked      = 0;
 static mach_vm_address_t gTargetAddr  = 0;
 static int *gXcpmHwpEnabled           = nullptr;
+static int gXcpmOff                   = 0;     // 1.1.9: hphwp_xcpmoff=1 (opt-in, boot only)
+static volatile uint64_t gTakeoverWrites = 0, gTakeoverCalls = 0;
 
 using XcpmSetPstateFn = void (*)(uint32_t multiplier);
 static XcpmSetPstateFn gOrigXcpmSetPstate = nullptr;
@@ -384,7 +402,10 @@ static void hookedXcpmSetPstate(uint32_t multiplier) {
         return;
     }
 
-    if (!gXcpmHwpEnabled || *gXcpmHwpEnabled == 0) {
+    if (gXcpmOff && gXcpmHwpEnabled && !__atomic_load_n(&gEnabled, __ATOMIC_RELAXED) && *gXcpmHwpEnabled == 0) {
+        *gXcpmHwpEnabled = 1;   // 1.1.9: enable=0 with takeover -> hand HWP back to XCPM at once
+    }
+    if (!gXcpmHwpEnabled || (*gXcpmHwpEnabled == 0 && !gXcpmOff)) {
         orig(multiplier);
         return;
     }
@@ -392,6 +413,31 @@ static void hookedXcpmSetPstate(uint32_t multiplier) {
     const bool cpuOk = (cpu >= 0 && cpu < kMaxCpus);
     const uint32_t gen = __atomic_load_n(&gGen, __ATOMIC_ACQUIRE);
     const bool stale = cpuOk && __atomic_load_n(&gCaps[cpu].seenGen, __ATOMIC_RELAXED) != gen;
+
+    // 1.1.9 opt-in takeover: XCPM's HWP writes off, one per-core request written here, checked with one rdmsr/call
+    if (gXcpmOff && gXcpmHwpEnabled && __atomic_load_n(&gEnabled, __ATOMIC_RELAXED)) {
+        if (*gXcpmHwpEnabled) *gXcpmHwpEnabled = 0;   // XCPM may set it again (init/wake): keep it off
+        orig(multiplier);
+        if (!cpuOk || !__atomic_load_n(&gCaps[cpu].valid, __ATOMIC_ACQUIRE)) return;
+        __atomic_fetch_add(&gTakeoverCalls, 1ULL, __ATOMIC_RELAXED);
+        const uint64_t cur = rdmsr64_inline(kMsrHwpRequest);
+        const uint32_t hi = gCaps[cpu].highest, lo = gCaps[cpu].lowest;
+        uint32_t mn = static_cast<uint32_t>(cur & 0xFFu);
+        if (mn < lo) mn = lo;
+        if (hi > 0 && mn > hi) mn = hi;
+        const int epp = __atomic_load_n(&gEppOverride, __ATOMIC_RELAXED);
+        const uint64_t eppBits = (epp >= 0 && epp <= 255) ? (static_cast<uint64_t>(epp) << 24) : (cur & 0xFF000000ULL);
+        const uint64_t want = (cur & 0xFFFFFFFF00000000ULL & ~(1ULL << 42)) | eppBits |
+                              (static_cast<uint64_t>(hi ? hi : ((cur >> 8) & 0xFFu)) << 8) | mn;   // desired = 0
+        if (want != cur) {
+            wrmsr64_inline(kMsrHwpRequest, want);
+            __atomic_fetch_add(&gTakeoverWrites, 1ULL, __ATOMIC_RELAXED);
+        }
+        if (stale) __atomic_store_n(&gCaps[cpu].seenGen, gen, __ATOMIC_RELEASE);
+        __atomic_store_n(&gCaps[cpu].lastReq, want, __ATOMIC_RELAXED);
+        __atomic_store_n(&gCaps[cpu].lastSeen, mach_absolute_time(), __ATOMIC_RELAXED);
+        return;
+    }
 
     if (!__atomic_load_n(&gEnabled, __ATOMIC_RELAXED)) {
         orig(multiplier);
@@ -837,7 +883,15 @@ static int sysctlMmioPl2Handler(struct sysctl_oid *oidp, void *arg1, int arg2, s
 // 1.1.7: enforcer for msr_pl1/2 + mmio_pl1/2 (values from boot-args or sysctl). Thread context, every 30 s.
 static thread_call_t gPlCall = nullptr;
 static volatile uint64_t gPlTicks = 0, gMmioReapply = 0;
+// 1.1.9: sleep quiesce state (see header)
+static volatile int gSleepQ = 1;            // 0 with -hphwpnosleepq
+static volatile int gSysAsleep = 0;         // between WillSleep and WillPowerOn/HasPoweredOn
+static volatile uint64_t gSqSleeps = 0, gSqWakes = 0, gSqCancelled = 0, gSqSkippedArm = 0;
+static IONotifier *gSqNotifier = nullptr;
+static volatile int gSqState = 0;           // 0 not tried, 1 registered, -1 no root domain yet, -2 register failed
+static void sqRegisterOnce();
 static void plArm(uint32_t sec) {
+    if (__atomic_load_n(&gSysAsleep, __ATOMIC_ACQUIRE)) { __atomic_fetch_add(&gSqSkippedArm, 1ULL, __ATOMIC_RELAXED); return; }
     uint64_t deadline = 0;
     clock_interval_to_deadline(sec, 1000000000ULL, &deadline);
     thread_call_enter_delayed(gPlCall, deadline);
@@ -852,6 +906,8 @@ static bool mmioFieldIs(int which, int val) {   // MMIO PL field already = val W
 }
 static void plEnforce(thread_call_param_t, thread_call_param_t) {
     __atomic_fetch_add(&gPlTicks, 1ULL, __ATOMIC_RELAXED);
+    sqRegisterOnce();   // 1.1.9: root domain exists by the first tick (20 s after start)
+    if (__atomic_load_n(&gSysAsleep, __ATOMIC_ACQUIRE)) return;   // fired while going to sleep: re-armed on wake
     msrPlReapplyHere();
     const int m1 = __atomic_load_n(&gMmioPl1, __ATOMIC_RELAXED), m2 = __atomic_load_n(&gMmioPl2, __ATOMIC_RELAXED);
     if ((m1 > 0 || m2 > 0) && __atomic_load_n(&gMmioErr, __ATOMIC_RELAXED) != 2 && mmioEnsure()) {
@@ -861,6 +917,7 @@ static void plEnforce(thread_call_param_t, thread_call_param_t) {
     plArm(30);
 }
 static void plStart() {
+    if (checkKernelArgument("-hphwpnosleepq")) gSleepQ = 0;
     if (gBootPl1 > 0) { __atomic_store_n(&gMsrPl1, gBootPl1, __ATOMIC_RELAXED); __atomic_store_n(&gMmioPl1, gBootPl1, __ATOMIC_RELAXED); }
     if (gBootPl2 > 0) { __atomic_store_n(&gMsrPl2, gBootPl2, __ATOMIC_RELAXED); __atomic_store_n(&gMmioPl2, gBootPl2, __ATOMIC_RELAXED); }
     gPlCall = thread_call_allocate(plEnforce, nullptr);
@@ -1039,13 +1096,21 @@ static int osNum(OSObject *o, int dflt) {
     OSNumber *n = OSDynamicCast(OSNumber, o);
     return n ? static_cast<int>(static_cast<int64_t>(n->unsigned64BitValue())) : dflt;
 }
+static IOService *gBattSvc = nullptr;   // 1.1.9: cached + retained (only touched under gDcLock)
 static void readBattery(BattInfo &b) {
     b.ok = 0; b.ext = -1; b.mV = -1; b.mA = 0; b.tempC100 = -1; b.socPct = -1;
-    OSDictionary *m = IOService::nameMatching("AppleSmartBattery");
-    OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
-    if (m) m->release();
-    if (!it) return;
-    if (IOService *s = OSDynamicCast(IOService, it->getNextObject())) {
+    if (gBattSvc && (gBattSvc->isInactive() || !__atomic_load_n(&gSleepQ, __ATOMIC_RELAXED))) {
+        gBattSvc->release(); gBattSvc = nullptr;
+    }
+    if (!gBattSvc) {
+        OSDictionary *m = IOService::nameMatching("AppleSmartBattery");
+        OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+        if (m) m->release();
+        if (!it) return;
+        if (IOService *s = OSDynamicCast(IOService, it->getNextObject())) { s->retain(); gBattSvc = s; }
+        it->release();
+    }
+    if (IOService *s = gBattSvc) {
         OSBoolean *e = OSDynamicCast(OSBoolean, s->getProperty("ExternalConnected"));
         b.ext = e ? (e->isTrue() ? 1 : 0) : -1;
         b.mV = osNum(s->getProperty("Voltage"), -1);
@@ -1055,7 +1120,7 @@ static void readBattery(BattInfo &b) {
         b.socPct = (cur >= 0 && max > 0) ? (cur * 100) / max : -1;
         b.ok = (b.ext >= 0 && b.mV > 0) ? 1 : 0;
     }
-    it->release();
+    if (!__atomic_load_n(&gSleepQ, __ATOMIC_RELAXED) && gBattSvc) { gBattSvc->release(); gBattSvc = nullptr; }
 }
 
 // --- DC PL4 policy (opt-in) ---
@@ -1142,16 +1207,20 @@ static void dcTickLocked() {
     }
 }
 static void dcArm(uint32_t sec) {
+    if (__atomic_load_n(&gSysAsleep, __ATOMIC_ACQUIRE)) { __atomic_fetch_add(&gSqSkippedArm, 1ULL, __ATOMIC_RELAXED); return; }
     uint64_t deadline = 0;
     clock_interval_to_deadline(sec, 1000000000ULL, &deadline);
     thread_call_enter_delayed(gDcCall, deadline);
 }
 static void dcEnforce(thread_call_param_t, thread_call_param_t) {
+    if (__atomic_load_n(&gSysAsleep, __ATOMIC_ACQUIRE)) return;   // 1.1.9: re-armed on wake
     IOLockLock(gDcLock);
     dcTickLocked();
     const bool keep = __atomic_load_n(&gDcPl4Target, __ATOMIC_RELAXED) > 0 || gDcApplied;
+    // 1.1.9: fast (5 s) only while our raised PL4 is applied on battery; else 15 s
+    const bool fast = !__atomic_load_n(&gSleepQ, __ATOMIC_RELAXED) || (gDcApplied && gDcLastBatt.ext == 0);
     IOLockUnlock(gDcLock);
-    if (keep) dcArm(5);
+    if (keep) dcArm(fast ? 5 : 15);
 }
 static int sysctlDcPl4Handler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
     int val = __atomic_load_n(&gDcPl4Target, __ATOMIC_RELAXED);
@@ -1279,6 +1348,39 @@ static int sysctlEdpHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struc
     IOFree(buf, kLen);
     return err;
 }
+// 1.1.9: system sleep/wake notifier (root domain general interest; same channel registerSleepWakeInterest uses).
+// Handler only flips a flag and cancels/arms thread_calls (non-blocking). Leaving notify->returnValue at 0 acks at once.
+static IOReturn sqHandler(void *, void *, UInt32 type, IOService *, void *, vm_size_t) {
+    switch (type) {
+    case kIOMessageSystemWillSleep:
+        __atomic_store_n(&gSysAsleep, 1, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gSqSleeps, 1ULL, __ATOMIC_RELAXED);
+        if (gPlCall && thread_call_cancel(gPlCall)) __atomic_fetch_add(&gSqCancelled, 1ULL, __ATOMIC_RELAXED);
+        if (gDcCall && thread_call_cancel(gDcCall)) __atomic_fetch_add(&gSqCancelled, 1ULL, __ATOMIC_RELAXED);
+        break;
+    case kIOMessageSystemWillPowerOn:
+    case kIOMessageSystemHasPoweredOn:
+        if (__atomic_exchange_n(&gSysAsleep, 0, __ATOMIC_ACQ_REL)) {
+            __atomic_fetch_add(&gSqWakes, 1ULL, __ATOMIC_RELAXED);
+            if (gPlCall) plArm(2);
+            if (gDcCall && (__atomic_load_n(&gDcPl4Target, __ATOMIC_RELAXED) > 0 || gDcApplied)) dcArm(3);
+        }
+        break;
+    default:
+        break;
+    }
+    return kIOReturnSuccess;
+}
+static void sqRegisterOnce() {
+    if (!__atomic_load_n(&gSleepQ, __ATOMIC_RELAXED) || __atomic_load_n(&gSqState, __ATOMIC_ACQUIRE) > 0 ||
+        __atomic_load_n(&gSqState, __ATOMIC_ACQUIRE) == -2) return;
+    IOPMrootDomain *rd = IOService::getPMRootDomain();
+    if (!rd || !gIOGeneralInterest) { __atomic_store_n(&gSqState, -1, __ATOMIC_RELEASE); return; }
+    gSqNotifier = rd->registerInterest(gIOGeneralInterest, sqHandler, nullptr, nullptr);
+    __atomic_store_n(&gSqState, gSqNotifier ? 1 : -2, __ATOMIC_RELEASE);
+    SYSLOG("arlhwp", "1.1.9-hp sleep quiesce notifier %s", gSqNotifier ? "registered" : "FAILED (timers run as 1.1.8)");
+}
+
 static void dcStart() {
     gEdpLock = IOLockAlloc();
     gDcLock = IOLockAlloc();
@@ -1319,7 +1421,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     uint32_t plLock = static_cast<uint32_t>((pl610 >> 63) & 1u);
 
     int off = snprintf(buf, 6144,
-        "v1.1.8-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
+        "v1.1.9-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
         "HWP_PKG=0x%08llx(min=%u,max=%u,des=%u,epp=0x%02x) MSR_610=0x%016llx(PL1=%uW,PL2=%uW,lock=%u)\n"
         "POWER_CTL(1FC)=0x%llx PKG_THERM(1B1)=0x%llx LIMIT_REASONS(64F)=0x%llx\n",
         __atomic_load_n(&gHooked, __ATOMIC_RELAXED),
@@ -1380,6 +1482,16 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
         static_cast<unsigned long long>(__atomic_load_n(&gPlTicks, __ATOMIC_RELAXED)));
     off += mmioStatusLine(buf + off, static_cast<size_t>(6144 - off), pl610, punit);
     if (off < 5000) off += dcStatusLine(buf + off, static_cast<size_t>(6144 - off));
+    if (off < 5600) {
+        int n = snprintf(buf + off, static_cast<size_t>(6144 - off),
+            "SLEEPQ: on=%d state=%d asleep=%d sleeps=%llu wakes=%llu cancelled=%llu skipped_arm=%llu batt_cached=%d\n"
+            "XCPMOFF: on=%d xcpm_hwp_flag=%d takeover_calls=%llu takeover_writes=%llu\n",
+            gSleepQ, gSqState, gSysAsleep, static_cast<unsigned long long>(gSqSleeps), static_cast<unsigned long long>(gSqWakes),
+            static_cast<unsigned long long>(gSqCancelled), static_cast<unsigned long long>(gSqSkippedArm), gBattSvc != nullptr,
+            gXcpmOff, gXcpmHwpEnabled ? *gXcpmHwpEnabled : -1, static_cast<unsigned long long>(gTakeoverCalls),
+            static_cast<unsigned long long>(gTakeoverWrites));
+        if (n > 0) off += (n < 6144 - off) ? n : (6144 - off - 1);
+    }
     if (off < 5000) off += extraStatusLine(buf + off, static_cast<size_t>(6144 - off));
     const uint32_t gen = __atomic_load_n(&gGen, __ATOMIC_RELAXED);
     for (int i = 0; i < kMaxCpus && off < 5900; i++) {
@@ -1411,7 +1523,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     return err;
 }
 
-static int gVersion = 118;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
+static int gVersion = 119;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
 
 SYSCTL_NODE(_debug, OID_AUTO, hphwp, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
             "Arrow Lake-H XCPM HWP unit scaling fix");
@@ -1440,7 +1552,7 @@ SYSCTL_PROC(_debug_hphwp, OID_AUTO, max_floor,
             nullptr, 0, sysctlMaxFloorHandler, "I",
             "1 = raise per-core HWP max below the core's highest to highest (drops XCPM per-core caps)");
 SYSCTL_INT(_debug_hphwp, OID_AUTO, version, CTLFLAG_RD | CTLFLAG_LOCKED, &gVersion, 0,
-           "118 = 1.1.8-hp (no runtime mp_rendezvous; PSys + MMIO RAPL + E2/cTDP/D-state readout, psys_pl, mmio_pl1/2, msr_pl1/2, d3_unused, edp, dc_pl4)");
+           "119 = 1.1.9-hp (sleep quiesce; no runtime mp_rendezvous; PSys + MMIO RAPL + E2/cTDP/D-state readout, psys_pl, mmio_pl1/2, msr_pl1/2, d3_unused, edp, dc_pl4)");
 SYSCTL_PROC(_debug_hphwp, OID_AUTO, psys_pl,
             CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlPsysHandler, "I",
@@ -1608,6 +1720,8 @@ static void pluginStart() {
     if (PE_parse_boot_argn("arlhwp_percore", &v, sizeof(v))) gPerCore = v ? 1 : 0;
     v = 0;
     if (PE_parse_boot_argn("arlhwp_maxfloor", &v, sizeof(v))) gMaxFloor = v ? 1 : 0;
+    v = 0;
+    if (PE_parse_boot_argn("hphwp_xcpmoff", &v, sizeof(v))) gXcpmOff = (v == 1) ? 1 : 0;
     v = -1;
     if (PE_parse_boot_argn("arlhwp_epp", &v, sizeof(v))) gEppOverride = (v < 0) ? -1 : ((v > 255) ? 255 : v);
     SYSLOG("arlhwp", "1.1.2-hp per_core=%d epp_override=%d max_floor=%d (sysctl debug.hphwp, no runtime rendezvous)", gPerCore, gEppOverride, gMaxFloor);

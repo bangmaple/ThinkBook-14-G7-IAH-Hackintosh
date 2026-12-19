@@ -135,6 +135,12 @@ static int gEnabled     = 1;   // debug.hphwp.enable (1=启用修正, 0=透明�
 static int gDesiredZero = 1;   // debug.hphwp.desired_zero (1=单核硬件自主选频[默认M3], 0=按真实刻度缩放每核 desired)
 static int gPerCore     = 1;   // debug.hphwp.per_core (1=清零 bit42 Package_Control 使 P/E/LP-E 核独立控频, 0=保留原版 pkg 位)
 static int gMaxFloor    = 0;   // debug.hphwp.max_floor (1.1.2-hp: 1 = raise per-core max < HWP highest to highest)
+// 1.2.2-hp pebias (opt-in boot-arg hphwp_pebias=1): EPP floors per core type and EPB per power source, computed in
+// the 30 s tick / AC burst (registry reads), applied lazily by each core's own hook (no cross-calls).
+static int gPeBias = 0, gPeEppEDc = 208, gPeEppPLow = 200, gPeEppELow = 224, gPeLowSoc = 20;
+static int gPeEpbAc = 0, gPeEpbDc = 10, gPeEpbLow = 12;
+static volatile int gPeFloorP = -1, gPeFloorE = -1, gPeEpb = -1, gPeState = 0;   // state 0 off/AC, 1 battery, 2 low
+static bool gEpbOk = false;
 static int gEppOverride = -1;  // debug.hphwp.epp_override (-1=保留 XCPM/CPUFriend 分档 EPP, 0..255=在线标定覆写 EPP)
 static volatile uint32_t gGen = 1;   // 1.1.2-hp: bumped by every sysctl write; cores catch up lazily in the hook
 static volatile uint64_t gLazyApplied = 0;
@@ -477,6 +483,11 @@ static void hookedXcpmSetPstate(uint32_t multiplier) {
     if (stale) {
         // a setting changed (sysctl write): re-apply from the cached raw XCPM values on this core
         applyFixupOnCurrentCore(0ULL, 0ULL, true);
+        const int epb = __atomic_load_n(&gPeEpb, __ATOMIC_RELAXED);   // 1.2.2 pebias: EPB is per thread
+        if (gEpbOk && epb >= 0 && epb <= 15) {
+            const uint64_t v = rdmsr64_inline(0x1B0);
+            if ((v & 0xFULL) != static_cast<uint64_t>(epb)) wrmsr64_inline(0x1B0, (v & ~0xFULL) | static_cast<uint64_t>(epb));
+        }
         __atomic_store_n(&gCaps[cpu].seenGen, gen, __ATOMIC_RELEASE);
         __atomic_fetch_add(&gLazyApplied, 1ULL, __ATOMIC_RELAXED);
     }
@@ -484,11 +495,16 @@ static void hookedXcpmSetPstate(uint32_t multiplier) {
         // final enforcement on this core (see header): EPP override and max floor, whoever wrote 0x774
         const int epp = __atomic_load_n(&gEppOverride, __ATOMIC_RELAXED);
         const bool floorOn = __atomic_load_n(&gMaxFloor, __ATOMIC_RELAXED) != 0;
-        if (epp >= 0 || floorOn) {
+        // 1.2.2 pebias: battery floor for this core's type (0x20 = E/LP-E), never lowers a higher EPP
+        const int pol = __atomic_load_n(gCaps[cpu].coreType == 0x20 ? &gPeFloorE : &gPeFloorP, __ATOMIC_RELAXED);
+        if (epp >= 0 || floorOn || pol >= 0) {
             const uint64_t cur = rdmsr64_inline(kMsrHwpRequest);
             uint64_t want = cur;
             if (epp >= 0 && epp <= 255) {
                 want = (want & ~0xFF000000ULL) | (static_cast<uint64_t>(epp) << 24);
+            }
+            if (pol >= 0 && pol <= 255 && ((want >> 24) & 0xFFULL) < static_cast<uint64_t>(pol)) {
+                want = (want & ~0xFF000000ULL) | (static_cast<uint64_t>(pol) << 24);
             }
             const uint32_t hi = gCaps[cpu].highest;
             if (floorOn && hi > 0 && ((want >> 8) & 0xFFu) < hi) {
@@ -528,7 +544,7 @@ static void probeAndRefreshPerCpu(void *arg) {
 
 // 1.1.2-hp: sysctl handlers never cross-call. A write updates the setting and bumps gGen; every core re-applies on
 // its next xcpm_set_pstate (see hookedXcpmSetPstate). Root-only (no CTLFLAG_ANYBODY).
-static inline void bumpGen() { __atomic_fetch_add(&gGen, 1u, __ATOMIC_ACQ_REL); }
+static void bumpGen() { __atomic_fetch_add(&gGen, 1u, __ATOMIC_ACQ_REL); }
 
 static int sysctlEnableHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
     int val = __atomic_load_n(&gEnabled, __ATOMIC_RELAXED);
@@ -903,6 +919,7 @@ static volatile int gSqState = 0;           // 0 not tried, 1 registered, -1 no 
 static void sqRegisterOnce();
 static void acRegisterOnce();   // 1.2.1-hp
 static void tsPlTick();   // 1.2.0-hp
+static void peBiasUpdate();   // 1.2.2-hp
 static void plArm(uint32_t sec) {
     if (__atomic_load_n(&gSysAsleep, __ATOMIC_ACQUIRE)) { __atomic_fetch_add(&gSqSkippedArm, 1ULL, __ATOMIC_RELAXED); return; }
     uint64_t deadline = 0;
@@ -933,6 +950,7 @@ static void plEnforce(thread_call_param_t, thread_call_param_t) {
     if (__atomic_load_n(&gSysAsleep, __ATOMIC_ACQUIRE)) return;   // fired while going to sleep: re-armed on wake
     msrPlReapplyHere();
     tsPlTick();   // 1.2.0-hp: PL3 / AC PL4 targets
+    peBiasUpdate();   // 1.2.2-hp: EPP floors / EPB for the power source
     mmioPlReapplyNow();
     plArm(30);
 }
@@ -1158,6 +1176,26 @@ static volatile int gDcAllowedW = -1, gDcErr = 0, gDcApplied = 0;
 static volatile uint32_t gDcFwRaw = 0, gDcOurRaw = 0;   // firmware's DC value (saved) / the raw value we wrote
 static volatile uint64_t gDcWrites = 0, gDcRestores = 0, gDcTicks = 0;
 static BattInfo gDcLastBatt = { 0, -1, -1, 0, -1, -1 };
+static void bumpGen();
+// 1.2.2-hp pebias: AC = EPB ac, no EPP floors; battery = E-core EPP floor + EPB dc; low (<= lowsoc %) = P/E floors + EPB low.
+static void peBiasUpdate() {
+    if (!gPeBias || !gDcLock) return;
+    BattInfo b;
+    IOLockLock(gDcLock);
+    readBattery(b);
+    IOLockUnlock(gDcLock);
+    if (!b.ok) return;
+    const bool dc = b.ext == 0;
+    const bool low = dc && gPeLowSoc > 0 && b.socPct >= 0 && b.socPct <= gPeLowSoc;
+    const int st = low ? 2 : (dc ? 1 : 0);
+    const int p = low ? gPeEppPLow : -1;
+    const int e = low ? gPeEppELow : (dc ? gPeEppEDc : -1);
+    const int epb = low ? gPeEpbLow : (dc ? gPeEpbDc : gPeEpbAc);
+    __atomic_store_n(&gPeFloorP, p, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPeFloorE, e, __ATOMIC_RELAXED);
+    if (__atomic_exchange_n(&gPeEpb, epb, __ATOMIC_ACQ_REL) != epb || __atomic_exchange_n(&gPeState, st, __ATOMIC_ACQ_REL) != st)
+        bumpGen();   // EPB is re-applied on each core's next stale pass
+}
 static thread_call_t gDcCall = nullptr;
 
 static int dcAllowedW(const BattInfo &b) {
@@ -1646,6 +1684,7 @@ constexpr int kDcFastSteps = static_cast<int>(sizeof(kDcFastMs) / sizeof(kDcFast
 static void dcFastTick(thread_call_param_t, thread_call_param_t) {
     if (__atomic_load_n(&gSysAsleep, __ATOMIC_ACQUIRE)) return;   // the wake path re-arms the normal ticks
     __atomic_fetch_add(&gDcFastTicks, 1ULL, __ATOMIC_RELAXED);
+    peBiasUpdate();   // 1.2.2-hp
     const uint64_t t0 = __atomic_load_n(&gDcFastT0, __ATOMIC_ACQUIRE);
     const uint64_t now = mach_absolute_time();
     const int ms = static_cast<int>(now > t0 ? (now - t0) / 1000000ULL : 0ULL);
@@ -2012,6 +2051,14 @@ static void dcStart() {
     v = -1;
     if (PE_parse_boot_argn("hphwp_dc_minsoc", &v, sizeof(v)) && v >= 5 && v <= 100) gDcMinSoc = v;
     gDcCall = thread_call_allocate(dcEnforce, nullptr);
+    if (PE_parse_boot_argn("hphwp_pebias", &v, sizeof(v)) && v == 1) gPeBias = 1;   // 1.2.2-hp opt-in
+    {
+        uint32_t a = 0, bb = 0, c = 0, d = 0;
+        cpuid_leaf(6, 0, a, bb, c, d);
+        gEpbOk = (c & (1u << 3)) != 0;   // CPUID.06H:ECX[3] IA32_ENERGY_PERF_BIAS
+    }
+    SYSLOG("arlhwp", "1.2.2-hp pebias=%d epb_msr=%d (battery E-EPP>=%d, low<=%d%% P>=%d E>=%d, EPB ac/dc/low %d/%d/%d)",
+           gPeBias, gEpbOk, gPeEppEDc, gPeLowSoc, gPeEppPLow, gPeEppELow, gPeEpbAc, gPeEpbDc, gPeEpbLow);
     v = -1;
     if (PE_parse_boot_argn("hphwp_dcfast", &v, sizeof(v)) && v == 0) gDcFast = 0;   // 1.2.1-hp kill switch
     if (gDcFast) gDcFastCall = thread_call_allocate(dcFastTick, nullptr);
@@ -2045,7 +2092,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     uint32_t plLock = static_cast<uint32_t>((pl610 >> 63) & 1u);
 
     int off = snprintf(buf, 8192,
-        "v1.2.1-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
+        "v1.2.2-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
         "HWP_PKG=0x%08llx(min=%u,max=%u,des=%u,epp=0x%02x) MSR_610=0x%016llx(PL1=%uW,PL2=%uW,lock=%u)\n"
         "POWER_CTL(1FC)=0x%llx PKG_THERM(1B1)=0x%llx LIMIT_REASONS(64F)=0x%llx\n",
         __atomic_load_n(&gHooked, __ATOMIC_RELAXED),

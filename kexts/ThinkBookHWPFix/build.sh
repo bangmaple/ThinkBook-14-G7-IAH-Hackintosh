@@ -57,7 +57,7 @@ FLAGS=(
   -DDRIVER_PRIVATE
   -D__APPLE_API_PRIVATE
   -DPRODUCT_NAME=ThinkBookHWPFix
-  -DMODULE_VERSION=1.1.5
+  -DMODULE_VERSION=1.1.6
   -isystem "$LILU_INC"
   -I"$SDK/Headers"
   -isystem "$RES/include"

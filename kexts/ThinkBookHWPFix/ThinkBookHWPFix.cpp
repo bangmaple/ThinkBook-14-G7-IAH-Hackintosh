@@ -23,7 +23,7 @@
 //    thermal caps are then ignored too - hardware PL1/PL2/PROCHOT/TjMax still protect. Low Power Mode is never used
 //    on this machine. Test live (safe now): sudo sysctl debug.hphwp.max_floor=1 ; boot-arg arlhwp_maxfloor=1.
 //  * 1.1.4-hp: MMIO RAPL readout (00:04.0 BAR0+0x59A0) in status + opt-in debug.hphwp.mmio_pl1/mmio_pl2 (see below).
-//  * 1.1.5-hp: (a) mmio_pl1/mmio_pl2 writes copy the tau/clamp byte from MSR 0x610 when the MMIO field was disabled
+//  * 1.1.6-hp: (a) mmio_pl1/mmio_pl2 writes copy the tau/clamp byte from MSR 0x610 when the MMIO field was disabled
 //    or had tau=0 (else a fresh enable would run with a ~1 ms window). (b) read-only EXTRA line in status: MSR 0xE2
 //    PKG_CST_CONFIG_CONTROL (package C-state limit + lock), cTDP MSRs 0x648-0x64C, MMIO 0x5F3C/0x5F50 (cTDP mirror),
 //    and the PCI D-state (PMCSR) of 00:04.0 DTT, 00:08.0 GNA (8086:774c), 00:0b.0 NPU (8086:7d1d) - devices with no
@@ -570,6 +570,10 @@ static IOMemoryMap *gMmioMap = nullptr;
 static volatile uint8_t *gMmioVirt = nullptr;
 static uint64_t gMmioPhys = 0;
 static volatile int gMmioState = 0;   // 0 untried, 1 ok, -1 device not found, -2 map failed, -3 unit mismatch/all-ones
+// 1.1.6: when 00:04.0 is unusable (in D3 at boot on this HP: BAR reads all-ones), the same register block is read
+// through MCHBAR (host bridge 0:0:0 config 0x48, bit 0 = enable) + 0x59A0, as the DPTF ASL and older tools do.
+static volatile int gMmioSrc = 0;     // 0 none, 1 = 00:04.0 BAR0, 2 = MCHBAR
+static bool gMchTried = false;
 static volatile int gMmioPl1 = -1, gMmioPl2 = -1, gMmioErr = 0;
 static volatile uint64_t gMmioBefore = 0, gMmioAfter = 0;
 
@@ -649,6 +653,45 @@ static bool mmioEnsure() {
             dev->release();
         }
     }
+    if (gMmioState == 1 && gMmioSrc == 0) gMmioSrc = 1;
+    if (gMmioState != 1 && !gMchTried) {
+        gMchTried = true;
+        IOPCIDevice *hb = findIntelPci("0:0:0");
+        uint64_t mch = 0;
+        if (hb) {
+            mch = (static_cast<uint64_t>(hb->configRead32(0x4C)) << 32) | hb->configRead32(0x48);
+            hb->release();
+        }
+        const uint64_t base = mch & 0x000003FFFFFE0000ULL;
+        if (!(mch & 1) || !base) {
+            SYSLOG("arlhwp", "MCHBAR not enabled/found (0x%llx)", mch);
+            gMmioState = -4;
+        } else {
+            IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(base),
+                                                                             kMmioRaplNeed, kIODirectionInOut);
+            IOMemoryMap *map = md ? md->map(kIOMapInhibitCache) : nullptr;
+            if (md) md->release();
+            if (!map) {
+                gMmioState = -5;
+            } else {
+                gMmioPhys = base;
+                gMmioVirt = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+                const uint32_t unitMmio = mmioRead32(kMmioRaplUnit);
+                const uint64_t lim = mmioRead64(kMmioRaplLimit);
+                const uint64_t unitMsr = readMsrHere(kMsrPkgPowerUnit);
+                if (unitMmio == 0xFFFFFFFFu || lim == ~0ULL || (unitMmio & 0xFu) != (unitMsr & 0xFu) || (unitMsr & 0xFu) == 0) {
+                    map->release(); gMmioVirt = nullptr; gMmioState = -6;
+                    SYSLOG("arlhwp", "MCHBAR RAPL sanity failed (base 0x%llx unit mmio=0x%x msr=0x%llx lim=0x%llx)",
+                           base, unitMmio, unitMsr, lim);
+                } else {
+                    gMmioMap = map;
+                    gMmioSrc = 2;
+                    __atomic_store_n(&gMmioState, 1, __ATOMIC_RELEASE);
+                    SYSLOG("arlhwp", "MCHBAR RAPL at phys 0x%llx: 59A0=0x%llx", base, lim);
+                }
+            }
+        }
+    }
     const bool ok = (gMmioState == 1);
     IOLockUnlock(gMmioLock);
     return ok;
@@ -719,7 +762,7 @@ static int mmioStatusLine(char *buf, size_t len, uint64_t pl610, uint64_t punit)
     auto w = [pu](uint64_t raw) -> unsigned { return pu < 16 ? static_cast<unsigned>((raw & 0x7FFFu) >> pu) : 0u; };
     const unsigned msrTau = tauMs(static_cast<uint32_t>(pl610), tu);
     if (!mmioEnsure()) {
-        return snprintf(buf, len, "MMIO_RAPL: unavailable (state=%d) MSR_610 tau1=%ums\n",
+        return snprintf(buf, len, "MMIO_RAPL: unavailable (state=%d; -3 dtt dead, -4 no mchbar, -5 map, -6 mchbar sanity) MSR_610 tau1=%ums\n",
                         __atomic_load_n(&gMmioState, __ATOMIC_RELAXED), msrTau);
     }
     const uint64_t lim = mmioRead64(kMmioRaplLimit);
@@ -730,10 +773,10 @@ static int mmioStatusLine(char *buf, size_t len, uint64_t pl610, uint64_t punit)
     const unsigned e1 = (lo >> 15) & 1u, e2 = (hi >> 15) & 1u;
     const unsigned eff1 = e1 ? (m1 < r1 ? m1 : r1) : r1, eff2 = e2 ? (m2 < r2 ? m2 : r2) : r2;
     return snprintf(buf, len,
-        "MMIO_RAPL(59A0)=0x%016llx(PL1=%uW en=%u clamp=%u tau=%ums,PL2=%uW en=%u,lock=%u) PL4(59B0)=0x%llx(%uW) "
+        "MMIO_RAPL[%s](59A0)=0x%016llx(PL1=%uW en=%u clamp=%u tau=%ums,PL2=%uW en=%u,lock=%u) PL4(59B0)=0x%llx(%uW) "
         "INFO(5930)=0x%llx(TDP=%uW) MSR_610 tau1=%ums EFFECTIVE PL1=%uW PL2=%uW mmio_pl1=%d mmio_pl2=%d mmio_err=%d "
         "mmio_before=0x%llx mmio_after=0x%llx\n",
-        static_cast<unsigned long long>(lim), m1, e1, (lo >> 16) & 1u, tauMs(lo, tu), m2, e2,
+        gMmioSrc == 2 ? "mchbar" : "dtt", static_cast<unsigned long long>(lim), m1, e1, (lo >> 16) & 1u, tauMs(lo, tu), m2, e2,
         static_cast<unsigned>(lim >> 63), static_cast<unsigned long long>(pl4), w(pl4),
         static_cast<unsigned long long>(info), w(info), msrTau, eff1, eff2,
         __atomic_load_n(&gMmioPl1, __ATOMIC_RELAXED), __atomic_load_n(&gMmioPl2, __ATOMIC_RELAXED),
@@ -855,7 +898,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     uint32_t plLock = static_cast<uint32_t>((pl610 >> 63) & 1u);
 
     int off = snprintf(buf, 6144,
-        "v1.1.5-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
+        "v1.1.6-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
         "HWP_PKG=0x%08llx(min=%u,max=%u,des=%u,epp=0x%02x) MSR_610=0x%016llx(PL1=%uW,PL2=%uW,lock=%u)\n"
         "POWER_CTL(1FC)=0x%llx PKG_THERM(1B1)=0x%llx LIMIT_REASONS(64F)=0x%llx\n",
         __atomic_load_n(&gHooked, __ATOMIC_RELAXED),
@@ -936,7 +979,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     return err;
 }
 
-static int gVersion = 115;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
+static int gVersion = 116;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
 
 SYSCTL_NODE(_debug, OID_AUTO, hphwp, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
             "Arrow Lake-H XCPM HWP unit scaling fix");
@@ -965,7 +1008,7 @@ SYSCTL_PROC(_debug_hphwp, OID_AUTO, max_floor,
             nullptr, 0, sysctlMaxFloorHandler, "I",
             "1 = raise per-core HWP max below the core's highest to highest (drops XCPM per-core caps)");
 SYSCTL_INT(_debug_hphwp, OID_AUTO, version, CTLFLAG_RD | CTLFLAG_LOCKED, &gVersion, 0,
-           "115 = 1.1.5-hp (no runtime mp_rendezvous; PSys + MMIO RAPL + E2/cTDP/D-state readout, psys_pl, mmio_pl1/2, d3_unused)");
+           "116 = 1.1.6-hp (no runtime mp_rendezvous; PSys + MMIO RAPL + E2/cTDP/D-state readout, psys_pl, mmio_pl1/2, d3_unused)");
 SYSCTL_PROC(_debug_hphwp, OID_AUTO, psys_pl,
             CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlPsysHandler, "I",

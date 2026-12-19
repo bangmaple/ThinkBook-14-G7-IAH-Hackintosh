@@ -38,7 +38,14 @@
 //    counted as reapply. MSR writes: one rdmsr/wrmsr_carefully on the calling CPU (0x610 is package scope), no
 //    cross-call. Refused and never retried when the lock bit (63) of that register is set. tau/clamp kept; a
 //    disabled MMIO field gets the MSR's tau (28 s here). No boot-arg and no sysctl write = nothing touched.
-//    MSR 0x601 (PL4 / VR current limit) is never written: it protects the voltage regulator.
+//    MSR 0x601 (PL4 / VR current limit) is never written by 1.1.7 (1.1.8: only with hphwp_dc_pl4, see below).
+//  * 1.1.8-hp: (a) read-only debug.hphwp.edp: MSR 0x601/0x603/0x615/0x638/0x63A/0x640/0x642/0x64F/0x65C/0x6B0/0x6B1/
+//    0x1B0, package/IA/GT/PSys power from the energy counters, GT0 + media GT PERF_LIMIT_REASONS (GPU BAR0, read only),
+//    MCHBAR 0x5900-0x59FF dump. (b) opt-in battery PL4 (MSR 0x601 + MCHBAR 0x59B0): boot-arg hphwp_dc_pl4=<40..120>
+//    or sysctl debug.hphwp.dc_pl4. Only while on battery (AppleSmartBattery ExternalConnected = No), SoC >= 20 %,
+//    battery <= 45 C, >= 10.5 V; raise-only above the firmware's DC value, capped by a battery current budget
+//    (hphwp_dc_imax, default 10.7 A = what HP's own 80 W allows near empty) and by 120 W (HP's AC value). Restores
+//    the firmware value when a guard trips or it is turned off; leaves PL4 alone on AC. Off by default.
 //  * boot-arg arlhwp_epp=<0..255> = initial EPP override (default -1 = keep XCPM/CPUFriend EPP).
 //
 
@@ -55,6 +62,7 @@
 #include <kern/thread_call.h>
 #include <kern/clock.h>
 #include <stdint.h>
+#include <stdarg.h>
 
 extern "C" {
     int cpu_number(void);
@@ -975,6 +983,316 @@ static int extraStatusLine(char *buf, size_t len) {
     return off;
 }
 
+// ===================================================================================================================
+// 1.1.8-hp: EDP telemetry (read-only, debug.hphwp.edp) + opt-in battery PL4 (boot-arg hphwp_dc_pl4, default off).
+// Measured 2026-12-15 on battery: the HP firmware lowers PL4 (MSR 0x601 and MCHBAR 0x59B0) from 0x3C0/0x3F8
+// (120/127 W, AC) to 0x280 (80 W) when the adapter is pulled (EC _Q06 -> UDTS -> TM06 -> PT04 -> SW-SMI 0xB3,
+// "battery"); 0x64F bit 8 (other/EDP) is set and the GT tops out at ~1450 MHz (AC: 1650-2250) with SLPC asking 2250.
+// ===================================================================================================================
+static IOLock *gEdpLock = nullptr;      // energy snapshot + GT BAR maps
+static IOLock *gDcLock = nullptr;       // DC PL4 state machine
+
+// --- energy counters (power since the previous edp read) ---
+static const uint32_t kEnergyMsrs[4] = { 0x611 /*PKG*/, 0x639 /*PP0 IA*/, 0x641 /*PP1 GT*/, 0x64D /*PSYS*/ };
+static uint32_t gEnPrev[4] = { 0, 0, 0, 0 };
+static uint64_t gEnPrevT = 0;
+
+// --- GPU (0:2:0) BAR0 pages holding GT0_PERF_LIMIT_REASONS (0x1381A8) and the media GT copy (0x380000+0x138030),
+//     Linux i915 intel_gt_regs.h. Read only, uncached, mapped once; never written.
+static IOMemoryMap *gGtMap = nullptr, *gGtMediaMap = nullptr;
+static int gGtState = 0;                // 0 untried, 1 ok, <0 failed (-1 no dev, -2 BAR, -3 map)
+static int gGtTries = 0;
+static IOMemoryMap *mapPhysRO(uint64_t phys, uint32_t len) {
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(phys), len, kIODirectionIn);
+    IOMemoryMap *m = md ? md->map(kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
+    if (md) md->release();
+    return m;
+}
+static bool gtEnsureLocked() {
+    if (gGtState == 1) return true;
+    if (gGtTries >= 3) return false;
+    gGtTries++;
+    IOPCIDevice *g = findIntelPci("0:2:0");
+    if (!g) { gGtState = -1; return false; }
+    const uint32_t cls = g->configRead32(0x08) >> 24;
+    IODeviceMemory *dm = g->getDeviceMemoryWithIndex(0);
+    const uint64_t base = dm ? dm->getPhysicalAddress() : 0;
+    const uint64_t len = dm ? dm->getLength() : 0;
+    g->release();
+    if (cls != 0x03 || !base || len < 0x1000000ULL) { gGtState = -2; return false; }
+    gGtMap = mapPhysRO(base + 0x138000ULL, 0x1000);
+    gGtMediaMap = mapPhysRO(base + 0x380000ULL + 0x138000ULL, 0x1000);
+    if (!gGtMap) { if (gGtMediaMap) { gGtMediaMap->release(); gGtMediaMap = nullptr; } gGtState = -3; return false; }
+    gGtState = 1;
+    return true;
+}
+static int gtReasonsText(char *buf, size_t len, uint32_t v) {
+    return snprintf(buf, len, "0x%08x[%s%s%s%s%s%s%s%s|log:%s%s%s%s]", v,
+        (v & 1) ? " prochot" : "", (v & 2) ? " thermal" : "", (v & 0x20) ? " ratl" : "", (v & 0x40) ? " vr_therm" : "",
+        (v & 0x80) ? " vr_tdc" : "", (v & 0x100) ? " PL4/EDP" : "", (v & 0x400) ? " pl1" : "", (v & 0x800) ? " pl2" : "",
+        (v & 0x10000) ? " prochot" : "", (v & 0x1000000) ? " PL4/EDP" : "", (v & 0x4000000) ? " pl1" : "", (v & 0x8000000) ? " pl2" : "");
+}
+
+// --- battery state from the AppleSmartBattery service (SMCBatteryManager) ---
+struct BattInfo { int ok, ext, mV, mA, tempC100, socPct; };
+static int osNum(OSObject *o, int dflt) {
+    OSNumber *n = OSDynamicCast(OSNumber, o);
+    return n ? static_cast<int>(static_cast<int64_t>(n->unsigned64BitValue())) : dflt;
+}
+static void readBattery(BattInfo &b) {
+    b.ok = 0; b.ext = -1; b.mV = -1; b.mA = 0; b.tempC100 = -1; b.socPct = -1;
+    OSDictionary *m = IOService::nameMatching("AppleSmartBattery");
+    OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+    if (m) m->release();
+    if (!it) return;
+    if (IOService *s = OSDynamicCast(IOService, it->getNextObject())) {
+        OSBoolean *e = OSDynamicCast(OSBoolean, s->getProperty("ExternalConnected"));
+        b.ext = e ? (e->isTrue() ? 1 : 0) : -1;
+        b.mV = osNum(s->getProperty("Voltage"), -1);
+        b.mA = osNum(s->getProperty("InstantAmperage"), 0);
+        b.tempC100 = osNum(s->getProperty("Temperature"), -1);
+        const int cur = osNum(s->getProperty("CurrentCapacity"), -1), max = osNum(s->getProperty("MaxCapacity"), -1);
+        b.socPct = (cur >= 0 && max > 0) ? (cur * 100) / max : -1;
+        b.ok = (b.ext >= 0 && b.mV > 0) ? 1 : 0;
+    }
+    it->release();
+}
+
+// --- DC PL4 policy (opt-in) ---
+// Battery peak-current budget: HP's own DC PL4 (80 W) with the pack at ~9.9 V (3.3 V/cell, near empty under load),
+// a VR efficiency of 85 % and ~12 W for the rest of the platform is (80/0.85 + 12) / 9.9 = ~10.7 A. The kext allows
+// PL4(V) = (Imax * V - 12 W) * 0.85, i.e. never more battery current than HP's firmware already allows when the pack
+// is nearly empty; with a full pack (12.6 V) that is ~102 W, at 11.5 V ~92 W, at <= 10.0 V back to HP's 80 W.
+// Hard ceiling 120 W = the lowest PL4 the HP firmware itself programs on AC (0x3C0; the VR is sized for that).
+constexpr int kDcPl4HardMax = 120;
+constexpr int kDcRestW = 12, kDcEtaPct = 85;
+static volatile int gDcPl4Target = -1;  // W; -1 off
+static volatile int gDcImaxMa = 10700;  // hphwp_dc_imax=<mA>, 6000..10700 (it can only be lowered)
+static volatile int gDcMinSoc = 20, gDcMaxTempC100 = 4500, gDcMinMv = 10500;
+static volatile int gDcAllowedW = -1, gDcErr = 0, gDcApplied = 0;
+static volatile uint32_t gDcFwRaw = 0, gDcOurRaw = 0;   // firmware's DC value (saved) / the raw value we wrote
+static volatile uint64_t gDcWrites = 0, gDcRestores = 0, gDcTicks = 0;
+static BattInfo gDcLastBatt = { 0, -1, -1, 0, -1, -1 };
+static thread_call_t gDcCall = nullptr;
+
+static int dcAllowedW(const BattInfo &b) {
+    const int64_t w = ((static_cast<int64_t>(gDcImaxMa) * b.mV / 1000000LL) - kDcRestW) * kDcEtaPct / 100;
+    return static_cast<int>(w);
+}
+// write PL4 = raw to MSR 0x601 (and to MCHBAR 0x59B0 if it did not follow). 0 = ok.
+static int pl4WriteRaw(uint32_t raw) {
+    uint32_t lo = 0, hi = 0;
+    if (rdmsr_carefully(0x601, &lo, &hi) != 0) return 1;
+    if (lo >> 31) return 2;                                   // locked: never write
+    const uint32_t nlo = (lo & ~0x1FFFu) | (raw & 0x1FFFu);
+    if (nlo != lo && wrmsr_carefully(0x601, nlo, hi) != 0) return 3;
+    uint32_t alo = 0, ahi = 0;
+    if (rdmsr_carefully(0x601, &alo, &ahi) != 0 || (alo & 0x1FFFu) != (raw & 0x1FFFu)) return 4;
+    if (__atomic_load_n(&gMmioState, __ATOMIC_ACQUIRE) == 1) {
+        IOLockLock(gMmioLock);
+        const uint64_t cur = mmioRead64(kMmioRaplPl4);
+        if ((cur & 0x1FFFULL) != (raw & 0x1FFFu) && !((cur >> 31) & 1ULL) && cur != ~0ULL) {
+            *reinterpret_cast<volatile uint64_t *>(gMmioVirt + kMmioRaplPl4) = (cur & ~0x1FFFULL) | (raw & 0x1FFFu);
+        }
+        const uint64_t after = mmioRead64(kMmioRaplPl4);
+        IOLockUnlock(gMmioLock);
+        if ((after & 0x1FFFULL) != (raw & 0x1FFFu)) return 5;
+    }
+    return 0;
+}
+static void dcTickLocked() {
+    __atomic_fetch_add(&gDcTicks, 1ULL, __ATOMIC_RELAXED);
+    const int target = __atomic_load_n(&gDcPl4Target, __ATOMIC_RELAXED);
+    uint32_t lo = 0, hi = 0;
+    if (rdmsr_carefully(0x601, &lo, &hi) != 0) { gDcErr = 1; return; }
+    if (lo >> 31) { gDcErr = 2; return; }
+    const uint32_t unit = static_cast<uint32_t>(readMsrHere(kMsrPkgPowerUnit) & 0xFu);
+    if (unit == 0 || unit > 6) { gDcErr = 6; return; }
+    const uint32_t cur = lo & 0x1FFFu;
+    (void)mmioEnsure();
+    BattInfo b; readBattery(b); gDcLastBatt = b;
+    // firmware rewrote PL4 since our write (unplug/replug SMI, wake): forget our write
+    if (gDcApplied && cur != gDcOurRaw) { gDcApplied = 0; }
+    bool guardOk = target > 0 && b.ok && b.ext == 0 && b.mV >= gDcMinMv && b.socPct >= gDcMinSoc &&
+                   (b.tempC100 < 0 || b.tempC100 <= gDcMaxTempC100);
+    int allowW = -1;
+    if (guardOk) {
+        allowW = dcAllowedW(b);
+        if (allowW > target) allowW = target;
+        if (allowW > kDcPl4HardMax) allowW = kDcPl4HardMax;
+    }
+    gDcAllowedW = allowW;
+    const uint32_t fw = gDcApplied ? gDcFwRaw : cur;
+    const uint32_t allowRaw = (allowW > 0) ? (static_cast<uint32_t>(allowW) << unit) & 0x1FFFu : 0;
+    if (guardOk && allowRaw > fw) {
+        if (cur != allowRaw) {                                // raise (or follow the battery-voltage budget down)
+            if (!gDcApplied) gDcFwRaw = cur;
+            const int rc = pl4WriteRaw(allowRaw);
+            gDcErr = rc;
+            if (rc == 0) { gDcOurRaw = allowRaw; gDcApplied = 1; __atomic_fetch_add(&gDcWrites, 1ULL, __ATOMIC_RELAXED); }
+        }
+    } else if (gDcApplied) {                                  // AC, guard tripped, budget <= firmware, or off
+        if (b.ext == 1) {                                     // on AC: firmware's SMI owns PL4, leave it alone
+            gDcApplied = 0;
+        } else {
+            const int rc = pl4WriteRaw(gDcFwRaw);
+            gDcErr = rc;
+            if (rc == 0) { gDcApplied = 0; __atomic_fetch_add(&gDcRestores, 1ULL, __ATOMIC_RELAXED); }
+        }
+    }
+}
+static void dcArm(uint32_t sec) {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(sec, 1000000000ULL, &deadline);
+    thread_call_enter_delayed(gDcCall, deadline);
+}
+static void dcEnforce(thread_call_param_t, thread_call_param_t) {
+    IOLockLock(gDcLock);
+    dcTickLocked();
+    const bool keep = __atomic_load_n(&gDcPl4Target, __ATOMIC_RELAXED) > 0 || gDcApplied;
+    IOLockUnlock(gDcLock);
+    if (keep) dcArm(5);
+}
+static int sysctlDcPl4Handler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gDcPl4Target, __ATOMIC_RELAXED);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    (void)arg1; (void)arg2;
+    if (val == 0) val = -1;
+    if (val != -1 && (val < 40 || val > kDcPl4HardMax)) return EINVAL;
+    if (!gDcLock || !gDcCall) return ENODEV;
+    IOLockLock(gDcLock);
+    __atomic_store_n(&gDcPl4Target, val, __ATOMIC_RELAXED);
+    dcTickLocked();                                           // -1 restores the firmware value at once
+    const int rc = gDcErr;
+    IOLockUnlock(gDcLock);
+    if (val > 0) dcArm(5);
+    return (rc == 0) ? 0 : ((rc == 2) ? EPERM : EIO);
+}
+static int dcStatusLine(char *buf, size_t len) {
+    if (!gDcLock) return 0;
+    IOLockLock(gDcLock);
+    const BattInfo b = gDcLastBatt;
+    const int n = snprintf(buf, len,
+        "DC_PL4: target=%d allowed=%dW applied=%d fw_raw=0x%x our_raw=0x%x writes=%llu restores=%llu ticks=%llu err=%d "
+        "imax=%dmA min_soc=%d%% max_temp=%d.%02dC min_mv=%d batt(ok=%d ext=%d %dmV %dmA T=%d soc=%d%%)\n",
+        __atomic_load_n(&gDcPl4Target, __ATOMIC_RELAXED), gDcAllowedW, gDcApplied, gDcFwRaw, gDcOurRaw,
+        static_cast<unsigned long long>(gDcWrites), static_cast<unsigned long long>(gDcRestores),
+        static_cast<unsigned long long>(gDcTicks), gDcErr, gDcImaxMa, gDcMinSoc, gDcMaxTempC100 / 100,
+        gDcMaxTempC100 % 100, gDcMinMv, b.ok, b.ext, b.mV, b.mA, b.tempC100, b.socPct);
+    IOLockUnlock(gDcLock);
+    if (n < 0) return 0;
+    return (n >= static_cast<int>(len)) ? static_cast<int>(len) - 1 : n;
+}
+
+// bounded append: never writes past len, off stays <= len - 1
+static void ap(char *buf, size_t len, int *off, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+static void ap(char *buf, size_t len, int *off, const char *fmt, ...) {
+    if (*off < 0 || *off >= static_cast<int>(len) - 1) return;
+    va_list va;
+    va_start(va, fmt);
+    const int n = vsnprintf(buf + *off, len - static_cast<size_t>(*off), fmt, va);
+    va_end(va);
+    if (n > 0) *off += n;
+    if (*off > static_cast<int>(len) - 1) *off = static_cast<int>(len) - 1;
+}
+
+// debug.hphwp.edp (read-only, anyone): the registers that can hold the GT back, read on the calling CPU, no cross-call.
+static int sysctlEdpHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+    (void)arg1; (void)arg2;
+    if (req->newptr) return EPERM;
+    const size_t kLen = 4096;
+    char *buf = static_cast<char *>(IOMalloc(kLen));
+    if (!buf) return ENOMEM;
+    buf[0] = 0;
+    int off = 0;
+    char t[160];
+    static const uint32_t msrs[] = { 0x601, 0x603, 0x606, 0x615, 0x638, 0x63A, 0x640, 0x642, 0x64F, 0x65C,
+                                     0x6B0, 0x6B1, 0x1B0, 0x1B1, 0x19C };
+    ap(buf, kLen, &off, "MSR:");
+    for (uint32_t m : msrs) {
+        uint32_t lo = 0, hi = 0;
+        if (rdmsr_carefully(m, &lo, &hi) == 0)
+            ap(buf, kLen, &off, " %X=0x%llx", m, (static_cast<unsigned long long>(hi) << 32) | lo);
+        else
+            ap(buf, kLen, &off, " %X=gp", m);
+    }
+    {
+        const uint64_t v601 = readMsrHere(0x601);
+        const uint32_t pu = static_cast<uint32_t>(readMsrHere(kMsrPkgPowerUnit) & 0xFu);
+        ap(buf, kLen, &off, "\nPL4(601)=%uW lock=%u\n", pu < 16 ? static_cast<unsigned>((v601 & 0x1FFFu) >> pu) : 0u,
+           static_cast<unsigned>((v601 >> 31) & 1u));
+    }
+    if (gEdpLock) {
+        IOLockLock(gEdpLock);
+        // power from the energy counters since the previous read
+        const uint32_t esu = static_cast<uint32_t>((readMsrHere(kMsrPkgPowerUnit) >> 8) & 0x1Fu);
+        const uint64_t now = mach_absolute_time();
+        uint32_t cur[4];
+        for (int i = 0; i < 4; i++) cur[i] = static_cast<uint32_t>(readMsrHere(kEnergyMsrs[i]));
+        if (gEnPrevT && now > gEnPrevT + 100000000ULL) {
+            const uint64_t dtUs = (now - gEnPrevT) / 1000ULL;
+            static const char *nm[4] = { "pkg", "ia", "gt", "psys" };
+            ap(buf, kLen, &off, "POWER(over %llums):", static_cast<unsigned long long>(dtUs / 1000ULL));
+            for (int i = 0; i < 4; i++) {
+                const uint64_t d = static_cast<uint32_t>(cur[i] - gEnPrev[i]);
+                const uint64_t uJ = (d * 1000000ULL) >> esu;
+                const uint64_t mW = dtUs ? (uJ * 1000ULL) / dtUs : 0;
+                ap(buf, kLen, &off, " %s=%llu.%03lluW", nm[i], static_cast<unsigned long long>(mW / 1000ULL),
+                   static_cast<unsigned long long>(mW % 1000ULL));
+            }
+            ap(buf, kLen, &off, "\n");
+        } else {
+            ap(buf, kLen, &off, "POWER: read again after >=100 ms for watts\n");
+        }
+        for (int i = 0; i < 4; i++) gEnPrev[i] = cur[i];
+        gEnPrevT = now;
+        // GT limit reasons (read only)
+        if (gtEnsureLocked()) {
+            const uint32_t g0 = *reinterpret_cast<volatile uint32_t *>(gGtMap->getVirtualAddress() + 0x1A8);
+            gtReasonsText(t, sizeof(t), g0);
+            ap(buf, kLen, &off, "GT0_PERF_LIMIT_REASONS(1381A8)=%s", t);
+            if (gGtMediaMap) {
+                const uint32_t m0 = *reinterpret_cast<volatile uint32_t *>(gGtMediaMap->getVirtualAddress() + 0x030);
+                gtReasonsText(t, sizeof(t), m0);
+                ap(buf, kLen, &off, " MEDIA(4B8030)=%s", t);
+            }
+            ap(buf, kLen, &off, "\n");
+        } else {
+            ap(buf, kLen, &off, "GT: unavailable (state=%d)\n", gGtState);
+        }
+        IOLockUnlock(gEdpLock);
+    }
+    // MCHBAR 0x5900-0x59FF (pcode power/limit mirrors; PL4 at 0x59B0, PRIP/SECP turbo policy 0x5920/0x5924)
+    if (mmioEnsure()) {
+        IOLockLock(gMmioLock);
+        ap(buf, kLen, &off, "MCHBAR[%s] 5900..59FC:", gMmioSrc == 2 ? "mchbar" : "dtt");
+        for (uint32_t o = 0x5900; o < 0x5A00; o += 4) {
+            if ((o & 0x1F) == 0) ap(buf, kLen, &off, "\n %04X:", o);
+            ap(buf, kLen, &off, " %08x", mmioRead32(o));
+        }
+        IOLockUnlock(gMmioLock);
+        ap(buf, kLen, &off, "\n");
+    }
+    if (off < static_cast<int>(kLen) - 1) off += dcStatusLine(buf + off, kLen - static_cast<size_t>(off));
+    int err = sysctl_handle_string(oidp, buf, kLen, req);
+    IOFree(buf, kLen);
+    return err;
+}
+static void dcStart() {
+    gEdpLock = IOLockAlloc();
+    gDcLock = IOLockAlloc();
+    int v = -1;
+    if (PE_parse_boot_argn("hphwp_dc_pl4", &v, sizeof(v)) && v >= 40 && v <= kDcPl4HardMax) gDcPl4Target = v;
+    v = -1;
+    if (PE_parse_boot_argn("hphwp_dc_imax", &v, sizeof(v)) && v >= 6000 && v <= 10700) gDcImaxMa = v;
+    v = -1;
+    if (PE_parse_boot_argn("hphwp_dc_minsoc", &v, sizeof(v)) && v >= 5 && v <= 100) gDcMinSoc = v;
+    gDcCall = thread_call_allocate(dcEnforce, nullptr);
+    SYSLOG("arlhwp", "1.1.8-hp dc_pl4=%d imax=%dmA min_soc=%d (-1 = off, nothing written)", gDcPl4Target, gDcImaxMa, gDcMinSoc);
+    if (gDcCall && gDcPl4Target > 0) dcArm(25);
+}
+
 static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
     // Package-scope MSRs are the same from any CPU: read them on whatever CPU runs this syscall. Per-core values
     // come from the hook's cache (lastReq/lastSeen). No IPI, no rendezvous.
@@ -1001,7 +1319,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     uint32_t plLock = static_cast<uint32_t>((pl610 >> 63) & 1u);
 
     int off = snprintf(buf, 6144,
-        "v1.1.7-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
+        "v1.1.8-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
         "HWP_PKG=0x%08llx(min=%u,max=%u,des=%u,epp=0x%02x) MSR_610=0x%016llx(PL1=%uW,PL2=%uW,lock=%u)\n"
         "POWER_CTL(1FC)=0x%llx PKG_THERM(1B1)=0x%llx LIMIT_REASONS(64F)=0x%llx\n",
         __atomic_load_n(&gHooked, __ATOMIC_RELAXED),
@@ -1061,6 +1379,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
         static_cast<unsigned long long>(__atomic_load_n(&gMmioReapply, __ATOMIC_RELAXED)),
         static_cast<unsigned long long>(__atomic_load_n(&gPlTicks, __ATOMIC_RELAXED)));
     off += mmioStatusLine(buf + off, static_cast<size_t>(6144 - off), pl610, punit);
+    if (off < 5000) off += dcStatusLine(buf + off, static_cast<size_t>(6144 - off));
     if (off < 5000) off += extraStatusLine(buf + off, static_cast<size_t>(6144 - off));
     const uint32_t gen = __atomic_load_n(&gGen, __ATOMIC_RELAXED);
     for (int i = 0; i < kMaxCpus && off < 5900; i++) {
@@ -1092,7 +1411,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     return err;
 }
 
-static int gVersion = 117;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
+static int gVersion = 118;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
 
 SYSCTL_NODE(_debug, OID_AUTO, hphwp, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
             "Arrow Lake-H XCPM HWP unit scaling fix");
@@ -1121,7 +1440,7 @@ SYSCTL_PROC(_debug_hphwp, OID_AUTO, max_floor,
             nullptr, 0, sysctlMaxFloorHandler, "I",
             "1 = raise per-core HWP max below the core's highest to highest (drops XCPM per-core caps)");
 SYSCTL_INT(_debug_hphwp, OID_AUTO, version, CTLFLAG_RD | CTLFLAG_LOCKED, &gVersion, 0,
-           "117 = 1.1.7-hp (no runtime mp_rendezvous; PSys + MMIO RAPL + E2/cTDP/D-state readout, psys_pl, mmio_pl1/2, msr_pl1/2, d3_unused)");
+           "118 = 1.1.8-hp (no runtime mp_rendezvous; PSys + MMIO RAPL + E2/cTDP/D-state readout, psys_pl, mmio_pl1/2, msr_pl1/2, d3_unused, edp, dc_pl4)");
 SYSCTL_PROC(_debug_hphwp, OID_AUTO, psys_pl,
             CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlPsysHandler, "I",
@@ -1149,6 +1468,15 @@ SYSCTL_PROC(_debug_hphwp, OID_AUTO, d3_unused,
             nullptr, 0, sysctlD3Handler, "I",
             "-1 = untouched, 1 = GNA (0:8:0) + NPU (0:11:0) to D3hot if driverless, 0 = back to D0");
 
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, edp,
+            CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlEdpHandler, "A",
+            "1.1.8: read-only EDP telemetry: PL4/VR/PL3/PP0/PP1 MSRs, power since last read, GT perf limit reasons, MCHBAR 5900-59FF");
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, dc_pl4,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlDcPl4Handler, "I",
+            "1.1.8: -1/0 = off (restores the firmware's battery PL4), N = 40..120 W PL4 target on battery, bounded by the battery current budget");
+
 static bool gSysctlRegistered = false;
 
 static void registerSysctlsOnce() {
@@ -1167,6 +1495,8 @@ static void registerSysctlsOnce() {
     sysctl_register_oid(&sysctl__debug_hphwp_mmio_pl1);
     sysctl_register_oid(&sysctl__debug_hphwp_mmio_pl2);
     sysctl_register_oid(&sysctl__debug_hphwp_d3_unused);
+    sysctl_register_oid(&sysctl__debug_hphwp_edp);
+    sysctl_register_oid(&sysctl__debug_hphwp_dc_pl4);
     gSysctlRegistered = true;
 }
 
@@ -1289,6 +1619,7 @@ static void pluginStart() {
     if (PE_parse_boot_argn("hphwp_pl2", &v, sizeof(v)) && v >= 5 && v <= 1024) gBootPl2 = v;
     SYSLOG("arlhwp", "1.1.7-hp boot power limits pl1=%d pl2=%d (-1 = untouched)", gBootPl1, gBootPl2);
     plStart();
+    dcStart();
     lilu.onPatcherLoadForce(onPatcherLoad);
 }
 

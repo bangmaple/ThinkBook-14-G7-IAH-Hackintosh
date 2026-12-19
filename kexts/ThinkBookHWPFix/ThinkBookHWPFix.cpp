@@ -141,6 +141,12 @@ static int gPeBias = 0, gPeEppEDc = 208, gPeEppPLow = 200, gPeEppELow = 224, gPe
 static int gPeEpbAc = 0, gPeEpbDc = 10, gPeEpbLow = 12;
 static volatile int gPeFloorP = -1, gPeFloorE = -1, gPeEpb = -1, gPeState = 0;   // state 0 off/AC, 1 battery, 2 low
 static bool gEpbOk = false;
+// 1.2.3-hp: gPeBias 0 off, 1 on (floor yields to XCPM performance requests, default), 2 legacy 1.2.2 (always floor).
+// Root cause fixed: the 1.2.2 floor ran after orig() and rewrote the EPP XCPM had just picked for a core it was
+// driving hard (XCPM desired above the core's efficient ratio: foreground and pcps real-time override, e.g. the
+// coreaudiod HAL IO thread, which IntelHybridCores leaves unclassified and XNU places on E/LP-E cores too). On
+// battery that held E/LP-E cores at EPP 208 under real-time audio -> late IO cycles (coreaudiod 0xE00002EE).
+static volatile uint64_t gPeYields = 0, gPeFloors = 0;
 static int gEppOverride = -1;  // debug.hphwp.epp_override (-1=保留 XCPM/CPUFriend 分档 EPP, 0..255=在线标定覆写 EPP)
 static volatile uint32_t gGen = 1;   // 1.1.2-hp: bumped by every sysctl write; cores catch up lazily in the hook
 static volatile uint64_t gLazyApplied = 0;
@@ -496,7 +502,13 @@ static void hookedXcpmSetPstate(uint32_t multiplier) {
         const int epp = __atomic_load_n(&gEppOverride, __ATOMIC_RELAXED);
         const bool floorOn = __atomic_load_n(&gMaxFloor, __ATOMIC_RELAXED) != 0;
         // 1.2.2 pebias: battery floor for this core's type (0x20 = E/LP-E), never lowers a higher EPP
-        const int pol = __atomic_load_n(gCaps[cpu].coreType == 0x20 ? &gPeFloorE : &gPeFloorP, __ATOMIC_RELAXED);
+        int pol = __atomic_load_n(gCaps[cpu].coreType == 0x20 ? &gPeFloorE : &gPeFloorP, __ATOMIC_RELAXED);
+        if (pol >= 0 && __atomic_load_n(&gPeBias, __ATOMIC_RELAXED) == 1) {
+            // 1.2.3: XCPM's desired ratio above this core's efficient ratio = XCPM wants performance here; keep its EPP
+            const uint32_t des = static_cast<uint32_t>((rdmsr64_inline(kMsrHwpRequest) >> 16) & 0xFFu);
+            if (des > gCaps[cpu].efficient) { pol = -1; __atomic_fetch_add(&gPeYields, 1ULL, __ATOMIC_RELAXED); }
+            else __atomic_fetch_add(&gPeFloors, 1ULL, __ATOMIC_RELAXED);
+        }
         if (epp >= 0 || floorOn || pol >= 0) {
             const uint64_t cur = rdmsr64_inline(kMsrHwpRequest);
             uint64_t want = cur;
@@ -585,6 +597,22 @@ static int sysctlEppOverrideHandler(struct sysctl_oid *oidp, void *arg1, int arg
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
         int clamped = (val < 0) ? -1 : ((val > 255) ? 255 : val);
         __atomic_store_n(&gEppOverride, clamped, __ATOMIC_RELEASE);
+        bumpGen();
+    }
+    (void)arg1; (void)arg2;
+    return err;
+}
+
+// 1.2.3-hp: debug.hphwp.pebias 0/1/2 at runtime (A/B without a reboot). Recomputed here (thread context, IOLock ok);
+// cores pick the new floors/EPB up lazily from their own hook via bumpGen (no cross-calls).
+static void peBiasUpdate();
+static int sysctlPeBiasHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gPeBias, __ATOMIC_RELAXED);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 2) return EINVAL;
+        __atomic_store_n(&gPeBias, val, __ATOMIC_RELEASE);
+        peBiasUpdate();
         bumpGen();
     }
     (void)arg1; (void)arg2;
@@ -1179,7 +1207,15 @@ static BattInfo gDcLastBatt = { 0, -1, -1, 0, -1, -1 };
 static void bumpGen();
 // 1.2.2-hp pebias: AC = EPB ac, no EPP floors; battery = E-core EPP floor + EPB dc; low (<= lowsoc %) = P/E floors + EPB low.
 static void peBiasUpdate() {
-    if (!gPeBias || !gDcLock) return;
+    if (!gDcLock) return;
+    if (!__atomic_load_n(&gPeBias, __ATOMIC_RELAXED)) {   // 1.2.3: off at runtime -> no floors, EPB back to the AC value
+        __atomic_store_n(&gPeFloorP, -1, __ATOMIC_RELAXED);
+        __atomic_store_n(&gPeFloorE, -1, __ATOMIC_RELAXED);
+        const int epb = __atomic_load_n(&gPeEpb, __ATOMIC_RELAXED) >= 0 ? gPeEpbAc : -1;   // never touched EPB: leave it
+        if (__atomic_exchange_n(&gPeEpb, epb, __ATOMIC_ACQ_REL) != epb || __atomic_exchange_n(&gPeState, 0, __ATOMIC_ACQ_REL) != 0)
+            bumpGen();
+        return;
+    }
     BattInfo b;
     IOLockLock(gDcLock);
     readBattery(b);
@@ -2051,13 +2087,13 @@ static void dcStart() {
     v = -1;
     if (PE_parse_boot_argn("hphwp_dc_minsoc", &v, sizeof(v)) && v >= 5 && v <= 100) gDcMinSoc = v;
     gDcCall = thread_call_allocate(dcEnforce, nullptr);
-    if (PE_parse_boot_argn("hphwp_pebias", &v, sizeof(v)) && v == 1) gPeBias = 1;   // 1.2.2-hp opt-in
+    if (PE_parse_boot_argn("hphwp_pebias", &v, sizeof(v)) && v >= 1 && v <= 2) gPeBias = v;   // 1.2.2-hp opt-in (1.2.3: 2 = legacy)
     {
         uint32_t a = 0, bb = 0, c = 0, d = 0;
         cpuid_leaf(6, 0, a, bb, c, d);
         gEpbOk = (c & (1u << 3)) != 0;   // CPUID.06H:ECX[3] IA32_ENERGY_PERF_BIAS
     }
-    SYSLOG("arlhwp", "1.2.2-hp pebias=%d epb_msr=%d (battery E-EPP>=%d, low<=%d%% P>=%d E>=%d, EPB ac/dc/low %d/%d/%d)",
+    SYSLOG("arlhwp", "1.2.3-hp pebias=%d epb_msr=%d (battery E-EPP>=%d, low<=%d%% P>=%d E>=%d, EPB ac/dc/low %d/%d/%d)",
            gPeBias, gEpbOk, gPeEppEDc, gPeLowSoc, gPeEppPLow, gPeEppELow, gPeEpbAc, gPeEpbDc, gPeEpbLow);
     v = -1;
     if (PE_parse_boot_argn("hphwp_dcfast", &v, sizeof(v)) && v == 0) gDcFast = 0;   // 1.2.1-hp kill switch
@@ -2092,7 +2128,8 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     uint32_t plLock = static_cast<uint32_t>((pl610 >> 63) & 1u);
 
     int off = snprintf(buf, 8192,
-        "v1.2.2-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
+        "v1.2.3-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu"
+        " pebias=%d pe_state=%d floorP=%d floorE=%d epb=%d pe_floor=%llu pe_yield=%llu\n"
         "HWP_PKG=0x%08llx(min=%u,max=%u,des=%u,epp=0x%02x) MSR_610=0x%016llx(PL1=%uW,PL2=%uW,lock=%u)\n"
         "POWER_CTL(1FC)=0x%llx PKG_THERM(1B1)=0x%llx LIMIT_REASONS(64F)=0x%llx\n",
         __atomic_load_n(&gHooked, __ATOMIC_RELAXED),
@@ -2111,6 +2148,11 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
         __atomic_load_n(&gEnforceFixes, __ATOMIC_RELAXED),
         __atomic_load_n(&gGen, __ATOMIC_RELAXED),
         __atomic_load_n(&gLazyApplied, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPeBias, __ATOMIC_RELAXED), __atomic_load_n(&gPeState, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPeFloorP, __ATOMIC_RELAXED), __atomic_load_n(&gPeFloorE, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPeEpb, __ATOMIC_RELAXED),
+        static_cast<unsigned long long>(__atomic_load_n(&gPeFloors, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gPeYields, __ATOMIC_RELAXED)),
         static_cast<unsigned long long>(pkg & 0xFFFFFFFFULL),
         static_cast<unsigned>(pkg & 0xFFu),
         static_cast<unsigned>((pkg >> 8) & 0xFFu),
@@ -2197,7 +2239,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     return err;
 }
 
-static int gVersion = 121;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
+static int gVersion = 123;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
 
 SYSCTL_NODE(_debug, OID_AUTO, hphwp, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
             "Arrow Lake-H XCPM HWP unit scaling fix");
@@ -2217,6 +2259,10 @@ SYSCTL_PROC(_debug_hphwp, OID_AUTO, epp_override,
             CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlEppOverrideHandler, "I",
             "-1 = preserve XCPM/CPUFriend EPP, 0..255 = live override EPP");
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, pebias,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlPeBiasHandler, "I",
+            "1.2.3: 0 = off, 1 = battery EPP floor that yields to XCPM performance requests, 2 = legacy 1.2.2 floor");
 SYSCTL_PROC(_debug_hphwp, OID_AUTO, status,
             CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             nullptr, 0, sysctlStatusHandler, "A",
@@ -2226,7 +2272,7 @@ SYSCTL_PROC(_debug_hphwp, OID_AUTO, max_floor,
             nullptr, 0, sysctlMaxFloorHandler, "I",
             "1 = raise per-core HWP max below the core's highest to highest (drops XCPM per-core caps)");
 SYSCTL_INT(_debug_hphwp, OID_AUTO, version, CTLFLAG_RD | CTLFLAG_LOCKED, &gVersion, 0,
-           "121 = 1.2.1-hp (unplug recorder, dcfast; 1.2.0 pl3/pl4/bdprochot; 1.1.9 sleep quiesce; no runtime mp_rendezvous; PSys + MMIO RAPL + E2/cTDP/D-state readout, psys_pl, mmio_pl1/2, msr_pl1/2, d3_unused, edp, dc_pl4)");
+           "123 = 1.2.3-hp (pebias yields to XCPM perf requests + debug.hphwp.pebias; 1.2.2 pebias; 1.2.1 unplug recorder, dcfast; 1.2.0 pl3/pl4/bdprochot; 1.1.9 sleep quiesce; no runtime mp_rendezvous; PSys + MMIO RAPL + E2/cTDP/D-state readout, psys_pl, mmio_pl1/2, msr_pl1/2, d3_unused, edp, dc_pl4)");
 SYSCTL_PROC(_debug_hphwp, OID_AUTO, psys_pl,
             CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlPsysHandler, "I",
@@ -2315,6 +2361,7 @@ static void registerSysctlsOnce() {
     sysctl_register_oid(&sysctl__debug_hphwp_bd_templimit);
     sysctl_register_oid(&sysctl__debug_hphwp_unplug);
     sysctl_register_oid(&sysctl__debug_hphwp_unplug_arm);
+    sysctl_register_oid(&sysctl__debug_hphwp_pebias);
     gSysctlRegistered = true;
 }
 

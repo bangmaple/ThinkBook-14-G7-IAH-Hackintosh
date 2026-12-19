@@ -57,7 +57,7 @@ FLAGS=(
   -DDRIVER_PRIVATE
   -D__APPLE_API_PRIVATE
   -DPRODUCT_NAME=ThinkBookHWPFix
-  -DMODULE_VERSION=1.2.2
+  -DMODULE_VERSION=1.2.3
   -isystem "$LILU_INC"
   -I"$SDK/Headers"
   -isystem "$RES/include"
@@ -81,7 +81,7 @@ cat > "$WORK/kmod.c" << 'EOF'
 #include <mach/mach_types.h>
 extern kern_return_t ThinkBookHWPFix_kern_start(kmod_info_t *ki, void *d);
 extern kern_return_t ThinkBookHWPFix_kern_stop(kmod_info_t *ki, void *d);
-__attribute__((visibility("default"))) KMOD_EXPLICIT_DECL(com.thinkbook.HWPFix, "1.2.2", ThinkBookHWPFix_kern_start, ThinkBookHWPFix_kern_stop)
+__attribute__((visibility("default"))) KMOD_EXPLICIT_DECL(com.thinkbook.HWPFix, "1.2.3", ThinkBookHWPFix_kern_start, ThinkBookHWPFix_kern_stop)
 __private_extern__ kmod_start_func_t *_realmain = ThinkBookHWPFix_kern_start;
 __private_extern__ kmod_stop_func_t  *_antimain = ThinkBookHWPFix_kern_stop;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;

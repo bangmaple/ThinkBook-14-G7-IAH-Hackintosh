@@ -23,6 +23,13 @@
 //    thermal caps are then ignored too - hardware PL1/PL2/PROCHOT/TjMax still protect. Low Power Mode is never used
 //    on this machine. Test live (safe now): sudo sysctl debug.hphwp.max_floor=1 ; boot-arg arlhwp_maxfloor=1.
 //  * 1.1.4-hp: MMIO RAPL readout (00:04.0 BAR0+0x59A0) in status + opt-in debug.hphwp.mmio_pl1/mmio_pl2 (see below).
+//  * 1.1.5-hp: (a) mmio_pl1/mmio_pl2 writes copy the tau/clamp byte from MSR 0x610 when the MMIO field was disabled
+//    or had tau=0 (else a fresh enable would run with a ~1 ms window). (b) read-only EXTRA line in status: MSR 0xE2
+//    PKG_CST_CONFIG_CONTROL (package C-state limit + lock), cTDP MSRs 0x648-0x64C, MMIO 0x5F3C/0x5F50 (cTDP mirror),
+//    and the PCI D-state (PMCSR) of 00:04.0 DTT, 00:08.0 GNA (8086:774c), 00:0b.0 NPU (8086:7d1d) - devices with no
+//    macOS driver that Linux pmc/arl.c puts in D3 because they block package C-state entry. (c) opt-in
+//    debug.hphwp.d3_unused: 1 = put GNA + NPU in D3hot (only if no driver is attached), 0 = back to D0, -1 untouched.
+//    Runtime only; a reboot reverts everything. All MSR reads use rdmsr_carefully; still no cross-call.
 //  * boot-arg arlhwp_epp=<0..255> = initial EPP override (default -1 = keep XCPM/CPUFriend EPP).
 //
 
@@ -33,6 +40,7 @@
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
+#include <IOKit/pci/IOPCIDevice.h>
 #include <libkern/libkern.h>
 #include <sys/sysctl.h>
 #include <stdint.h>
@@ -568,6 +576,27 @@ static volatile uint64_t gMmioBefore = 0, gMmioAfter = 0;
 static inline uint64_t mmioRead64(uint32_t off) { return *reinterpret_cast<volatile uint64_t *>(gMmioVirt + off); }
 static inline uint32_t mmioRead32(uint32_t off) { return *reinterpret_cast<volatile uint32_t *>(gMmioVirt + off); }
 
+// Find the IOPCIDevice nub with "pcidebug" == bdf and vendor 8086. Returned retained (caller releases) or nullptr.
+static IOPCIDevice *findIntelPci(const char *bdf) {
+    IOPCIDevice *dev = nullptr;
+    OSDictionary *m = IOService::serviceMatching("IOPCIDevice");
+    OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+    if (m) m->release();
+    if (!it) return nullptr;
+    while (OSObject *o = it->getNextObject()) {
+        IOPCIDevice *s = OSDynamicCast(IOPCIDevice, o);
+        if (!s) continue;
+        OSString *dbg = OSDynamicCast(OSString, s->getProperty("pcidebug"));
+        OSData *ven = OSDynamicCast(OSData, s->getProperty("vendor-id"));
+        if (!dbg || !dbg->isEqualTo(bdf) || !ven || ven->getLength() < 2) continue;
+        const uint8_t *vb = static_cast<const uint8_t *>(ven->getBytesNoCopy());
+        if (vb[0] != 0x86 || vb[1] != 0x80) continue;
+        dev = s; dev->retain(); break;
+    }
+    it->release();
+    return dev;
+}
+
 static bool mmioEnsure() {
     if (__atomic_load_n(&gMmioState, __ATOMIC_ACQUIRE) == 1) return true;
     if (!gMmioLock) return false;
@@ -647,6 +676,13 @@ static int mmioPlWrite(int which, int val) {
         const int shift = (which == 1) ? 0 : 32;
         uint64_t v = before & ~(0xFFFFULL << shift);
         v |= (raw | 0x8000ULL) << shift;
+        // 1.1.5: a disabled field or tau=0 would give a ~1 ms window once enabled: take clamp+tau (bits 16-23 of
+        // this half) from MSR 0x610, which the firmware programmed (28 s on this machine).
+        const uint64_t half = before >> shift;
+        if (!(half & 0x8000ULL) || ((half >> 17) & 0x7FULL) == 0) {
+            const uint64_t msr610 = readMsrHere(kMsrPkgPowerLimit);
+            v = (v & ~(0xFFULL << (shift + 16))) | (msr610 & (0xFFULL << (shift + 16)));
+        }
         *reinterpret_cast<volatile uint64_t *>(gMmioVirt + kMmioRaplLimit) = v;
         const uint64_t after = mmioRead64(kMmioRaplLimit);
         __atomic_store_n(&gMmioAfter, after, __ATOMIC_RELAXED);
@@ -706,6 +742,93 @@ static int mmioStatusLine(char *buf, size_t len, uint64_t pl610, uint64_t punit)
         static_cast<unsigned long long>(__atomic_load_n(&gMmioAfter, __ATOMIC_RELAXED)));
 }
 
+// 1.1.5: D-state of a PCI function from its PM capability (PMCSR bits 1:0). -1 = no device, -2 = no PM cap.
+static int pciDState(IOPCIDevice *d, uint16_t *devId, int *hasClient) {
+    if (!d) return -1;
+    *devId = d->configRead16(static_cast<IOByteCount>(kIOPCIConfigDeviceID));
+    *hasClient = d->getClient() ? 1 : 0;
+    UInt8 off = 0;
+    if (!d->findPCICapability(kIOPCIPowerManagementCapability, &off) || !off) return -2;
+    return d->configRead16(static_cast<IOByteCount>(off + 4)) & 3;
+}
+
+static const struct { const char *bdf; uint16_t id; const char *name; } kD3Targets[] = {
+    { "0:8:0", 0x774C, "GNA" }, { "0:11:0", 0x7D1D, "NPU" },
+};
+static volatile int gD3Unused = -1, gD3Err = 0;
+static IOLock *gD3Lock = nullptr;
+
+static int d3Apply(int on) {
+    int rc = 0;
+    if (!gD3Lock) return ENODEV;
+    IOLockLock(gD3Lock);
+    for (const auto &t : kD3Targets) {
+        IOPCIDevice *d = findIntelPci(t.bdf);
+        if (!d) continue;
+        UInt8 off = 0;
+        const uint16_t id = d->configRead16(static_cast<IOByteCount>(kIOPCIConfigDeviceID));
+        if (id != t.id || d->getClient() || !d->findPCICapability(kIOPCIPowerManagementCapability, &off) || !off) {
+            rc = EPERM;   // unexpected device, a driver owns it, or no PM capability: leave it alone
+        } else {
+            uint16_t pmcsr = d->configRead16(static_cast<IOByteCount>(off + 4));
+            const uint16_t want = on ? 3 : 0;
+            if ((pmcsr & 3) != want) {
+                pmcsr = static_cast<uint16_t>((pmcsr & ~0x3u) & ~0x8000u);   // never write-1-clear PME status
+                d->configWrite16(static_cast<IOByteCount>(off + 4), static_cast<uint16_t>(pmcsr | want));
+                IOSleep(10);   // PCI PM: 10 ms D3hot <-> D0 transition time
+            }
+            SYSLOG("arlhwp", "d3_unused: %s %s PMCSR now 0x%x", t.name, t.bdf, d->configRead16(static_cast<IOByteCount>(off + 4)));
+        }
+        d->release();
+    }
+    IOLockUnlock(gD3Lock);
+    return rc;
+}
+
+static int sysctlD3Handler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gD3Unused, __ATOMIC_RELAXED);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    (void)arg1; (void)arg2;
+    if (val != 0 && val != 1) return EINVAL;
+    const int rc = d3Apply(val);
+    __atomic_store_n(&gD3Err, rc, __ATOMIC_RELAXED);
+    if (!rc) __atomic_store_n(&gD3Unused, val, __ATOMIC_RELAXED);
+    return rc;
+}
+
+// 1.1.5: read-only extra telemetry (package C-state limit, cTDP, PCI D-states of driverless devices)
+static int extraStatusLine(char *buf, size_t len) {
+    const uint64_t cst = readMsrHere(0xE2);
+    const uint64_t tdpNom = readMsrHere(0x648), tdp1 = readMsrHere(0x649), tdp2 = readMsrHere(0x64A);
+    const uint64_t tdpCtl = readMsrHere(0x64B), tar = readMsrHere(0x64C);
+    static const char *pcName[16] = { "PC0", "PC2", "PC3", "PC6", "PC7", "PC7s", "PC8", "PC9", "PC10",
+                                      "?9", "?10", "?11", "?12", "?13", "?14", "unlimited" };
+    int off = snprintf(buf, len,
+        "EXTRA: PKG_CST_CONFIG(E2)=0x%llx(limit=%u/%s lock=%u) CTDP: NOM(648)=0x%llx L1(649)=0x%llx L2(64A)=0x%llx "
+        "CTL(64B)=0x%llx(level=%u lock=%u) TAR(64C)=0x%llx",
+        static_cast<unsigned long long>(cst), static_cast<unsigned>(cst & 0xF), pcName[cst & 0xF],
+        static_cast<unsigned>((cst >> 15) & 1u), static_cast<unsigned long long>(tdpNom),
+        static_cast<unsigned long long>(tdp1), static_cast<unsigned long long>(tdp2),
+        static_cast<unsigned long long>(tdpCtl), static_cast<unsigned>(tdpCtl & 3u),
+        static_cast<unsigned>((tdpCtl >> 31) & 1u), static_cast<unsigned long long>(tar));
+    if (__atomic_load_n(&gMmioState, __ATOMIC_ACQUIRE) == 1 && off < static_cast<int>(len))
+        off += snprintf(buf + off, len - static_cast<size_t>(off), " MMIO 5F3C=0x%x 5F50=0x%x", mmioRead32(0x5F3C), mmioRead32(0x5F50));
+    static const char *bdfs[3] = { "0:4:0", "0:8:0", "0:11:0" };
+    for (int i = 0; i < 3 && off < static_cast<int>(len); i++) {
+        IOPCIDevice *d = findIntelPci(bdfs[i]);
+        uint16_t id = 0; int cl = 0;
+        const int ds = pciDState(d, &id, &cl);
+        if (d) d->release();
+        off += snprintf(buf + off, len - static_cast<size_t>(off), " %s[%04x]=%s%d%s", bdfs[i], id, ds >= 0 ? "D" : "err", ds,
+                        cl ? "+drv" : "");
+    }
+    if (off < static_cast<int>(len))
+        off += snprintf(buf + off, len - static_cast<size_t>(off), " d3_unused=%d d3_err=%d\n",
+                        __atomic_load_n(&gD3Unused, __ATOMIC_RELAXED), __atomic_load_n(&gD3Err, __ATOMIC_RELAXED));
+    return off;
+}
+
 static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
     // Package-scope MSRs are the same from any CPU: read them on whatever CPU runs this syscall. Per-core values
     // come from the hook's cache (lastReq/lastSeen). No IPI, no rendezvous.
@@ -732,7 +855,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     uint32_t plLock = static_cast<uint32_t>((pl610 >> 63) & 1u);
 
     int off = snprintf(buf, 6144,
-        "v1.1.4-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
+        "v1.1.5-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
         "HWP_PKG=0x%08llx(min=%u,max=%u,des=%u,epp=0x%02x) MSR_610=0x%016llx(PL1=%uW,PL2=%uW,lock=%u)\n"
         "POWER_CTL(1FC)=0x%llx PKG_THERM(1B1)=0x%llx LIMIT_REASONS(64F)=0x%llx\n",
         __atomic_load_n(&gHooked, __ATOMIC_RELAXED),
@@ -782,6 +905,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
             static_cast<unsigned long long>(__atomic_load_n(&gPsysAfter, __ATOMIC_RELAXED)));
     }
     off += mmioStatusLine(buf + off, static_cast<size_t>(6144 - off), pl610, punit);
+    if (off < 5000) off += extraStatusLine(buf + off, static_cast<size_t>(6144 - off));
     const uint32_t gen = __atomic_load_n(&gGen, __ATOMIC_RELAXED);
     for (int i = 0; i < kMaxCpus && off < 5900; i++) {
         const CoreHwpCap &c = gCaps[i];
@@ -812,7 +936,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     return err;
 }
 
-static int gVersion = 114;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
+static int gVersion = 115;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
 
 SYSCTL_NODE(_debug, OID_AUTO, hphwp, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
             "Arrow Lake-H XCPM HWP unit scaling fix");
@@ -841,7 +965,7 @@ SYSCTL_PROC(_debug_hphwp, OID_AUTO, max_floor,
             nullptr, 0, sysctlMaxFloorHandler, "I",
             "1 = raise per-core HWP max below the core's highest to highest (drops XCPM per-core caps)");
 SYSCTL_INT(_debug_hphwp, OID_AUTO, version, CTLFLAG_RD | CTLFLAG_LOCKED, &gVersion, 0,
-           "114 = 1.1.4-hp (no runtime mp_rendezvous; PSys + MMIO RAPL readout, psys_pl, mmio_pl1/2)");
+           "115 = 1.1.5-hp (no runtime mp_rendezvous; PSys + MMIO RAPL + E2/cTDP/D-state readout, psys_pl, mmio_pl1/2, d3_unused)");
 SYSCTL_PROC(_debug_hphwp, OID_AUTO, psys_pl,
             CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlPsysHandler, "I",
@@ -855,6 +979,11 @@ SYSCTL_PROC(_debug_hphwp, OID_AUTO, mmio_pl2,
             CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlMmioPl2Handler, "I",
             "-1 = untouched, N = MMIO RAPL (00:04.0 BAR0+0x59A0) PL2 = N W, 5..120, refused if locked");
+
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, d3_unused,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlD3Handler, "I",
+            "-1 = untouched, 1 = GNA (0:8:0) + NPU (0:11:0) to D3hot if driverless, 0 = back to D0");
 
 static bool gSysctlRegistered = false;
 
@@ -871,6 +1000,7 @@ static void registerSysctlsOnce() {
     sysctl_register_oid(&sysctl__debug_hphwp_psys_pl);
     sysctl_register_oid(&sysctl__debug_hphwp_mmio_pl1);
     sysctl_register_oid(&sysctl__debug_hphwp_mmio_pl2);
+    sysctl_register_oid(&sysctl__debug_hphwp_d3_unused);
     gSysctlRegistered = true;
 }
 
@@ -986,6 +1116,7 @@ static void pluginStart() {
     if (PE_parse_boot_argn("arlhwp_epp", &v, sizeof(v))) gEppOverride = (v < 0) ? -1 : ((v > 255) ? 255 : v);
     SYSLOG("arlhwp", "1.1.2-hp per_core=%d epp_override=%d max_floor=%d (sysctl debug.hphwp, no runtime rendezvous)", gPerCore, gEppOverride, gMaxFloor);
     gMmioLock = IOLockAlloc();
+    gD3Lock = IOLockAlloc();
     lilu.onPatcherLoadForce(onPatcherLoad);
 }
 

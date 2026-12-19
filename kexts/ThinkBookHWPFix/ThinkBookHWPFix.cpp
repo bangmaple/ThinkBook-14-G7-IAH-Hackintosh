@@ -366,6 +366,7 @@ struct LiveSnapshot {
     uint64_t pkg;
     uint64_t pl610;
     uint64_t punit;
+    uint64_t pwrctl, therm, pkgtherm, limits, perfst;   // HP: 0x1FC 0x19C 0x1B1 0x64F 0x198
     uint8_t  seen[kMaxCpus];
 };
 
@@ -389,6 +390,12 @@ static void snapshotPerCpu(void *arg) {
         if (rdmsr_carefully(kMsrPkgPowerUnit, &lo, &hi) == 0) {
             snap->punit = (static_cast<uint64_t>(hi) << 32) | lo;
         }
+        /* HP ProBook diagnosis: PROCHOT/thermal/limit reasons (read-only). */
+        if (rdmsr_carefully(0x1FC, &lo, &hi) == 0) snap->pwrctl = (static_cast<uint64_t>(hi) << 32) | lo;
+        if (rdmsr_carefully(0x19C, &lo, &hi) == 0) snap->therm = (static_cast<uint64_t>(hi) << 32) | lo;
+        if (rdmsr_carefully(0x1B1, &lo, &hi) == 0) snap->pkgtherm = (static_cast<uint64_t>(hi) << 32) | lo;
+        if (rdmsr_carefully(0x64F, &lo, &hi) == 0) snap->limits = (static_cast<uint64_t>(hi) << 32) | lo;
+        if (rdmsr_carefully(0x198, &lo, &hi) == 0) snap->perfst = (static_cast<uint64_t>(hi) << 32) | lo;
     }
 }
 
@@ -491,6 +498,11 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
         static_cast<unsigned long long>(snap->pl610),
         pl1W, pl2W, plLock);
 
+    off += snprintf(buf + off, static_cast<size_t>(4096 - off),
+        "POWER_CTL(1FC)=0x%llx THERM(19C)=0x%llx PKG_THERM(1B1)=0x%llx LIMIT_REASONS(64F)=0x%llx PERF_STATUS(198)=0x%llx ratio=%u\n",
+        static_cast<unsigned long long>(snap->pwrctl), static_cast<unsigned long long>(snap->therm),
+        static_cast<unsigned long long>(snap->pkgtherm), static_cast<unsigned long long>(snap->limits),
+        static_cast<unsigned long long>(snap->perfst), static_cast<unsigned>((snap->perfst >> 8) & 0xFFu));
     for (int i = 0; i < kMaxCpus && off < 3900; i++) {
         if (!snap->seen[i]) continue;
         const CoreHwpCap &c = gCaps[i];

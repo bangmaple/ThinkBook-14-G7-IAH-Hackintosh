@@ -22,6 +22,7 @@
 //    per-core caps (a2 keeps values < 51 so LPM/thermal caps survive). max_floor=1 drops them; XCPM's LPM and
 //    thermal caps are then ignored too - hardware PL1/PL2/PROCHOT/TjMax still protect. Low Power Mode is never used
 //    on this machine. Test live (safe now): sudo sysctl debug.hphwp.max_floor=1 ; boot-arg arlhwp_maxfloor=1.
+//  * 1.1.4-hp: MMIO RAPL readout (00:04.0 BAR0+0x59A0) in status + opt-in debug.hphwp.mmio_pl1/mmio_pl2 (see below).
 //  * boot-arg arlhwp_epp=<0..255> = initial EPP override (default -1 = keep XCPM/CPUFriend EPP).
 //
 
@@ -543,6 +544,168 @@ static int sysctlPsysHandler(struct sysctl_oid *oidp, void *arg1, int arg2, stru
     return 0;
 }
 
+// 1.1.4-hp: MMIO RAPL package power limit (Processor Thermal device 00:04.0 BAR0 + 0x59A0, the register Linux
+// processor_thermal_rapl / rapl_mmio uses; also 0x5938 unit, 0x59B0 PL4, 0x5930 info). The CPU enforces the LOWER of
+// MSR 0x610 and this MMIO copy. Measured 2026-12-14 23:38 on AC 60 W: 16 threads ran ~28 W for ~6 s, then held
+// ~16.8 W with 0x64F = PL1, while MSR 0x610 says PL1 33 W / PL2 60 W -> the firmware's MMIO limit is the binding one.
+// Read: lazily on the first status read (thread context, IOKit matching by "pcidebug" = "0:4:0", vendor 8086), one
+// IOMemoryMap kept. Sanity: MMIO 0x5938 power unit must equal MSR 0x606 bits 3:0, else MMIO is never used.
+// Write (opt-in, root): debug.hphwp.mmio_pl1 / mmio_pl2 = N W (5..120) sets that field + its enable bit, keeps tau
+// and clamp; refused (EPERM) when bit 63 (lock) is set. -1 = never written. No MSR write, no cross-call.
+constexpr uint32_t kMmioRaplLimit = 0x59A0;
+constexpr uint32_t kMmioRaplUnit  = 0x5938;
+constexpr uint32_t kMmioRaplInfo  = 0x5930;
+constexpr uint32_t kMmioRaplPl4   = 0x59B0;
+constexpr uint32_t kMmioRaplNeed  = 0x6000;
+static IOLock *gMmioLock = nullptr;
+static IOMemoryMap *gMmioMap = nullptr;
+static volatile uint8_t *gMmioVirt = nullptr;
+static uint64_t gMmioPhys = 0;
+static volatile int gMmioState = 0;   // 0 untried, 1 ok, -1 device not found, -2 map failed, -3 unit mismatch/all-ones
+static volatile int gMmioPl1 = -1, gMmioPl2 = -1, gMmioErr = 0;
+static volatile uint64_t gMmioBefore = 0, gMmioAfter = 0;
+
+static inline uint64_t mmioRead64(uint32_t off) { return *reinterpret_cast<volatile uint64_t *>(gMmioVirt + off); }
+static inline uint32_t mmioRead32(uint32_t off) { return *reinterpret_cast<volatile uint32_t *>(gMmioVirt + off); }
+
+static bool mmioEnsure() {
+    if (__atomic_load_n(&gMmioState, __ATOMIC_ACQUIRE) == 1) return true;
+    if (!gMmioLock) return false;
+    IOLockLock(gMmioLock);
+    if (gMmioState != 1 && gMmioState != -3) {
+        IOService *dev = nullptr;
+        OSDictionary *m = IOService::serviceMatching("IOPCIDevice");
+        OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+        if (m) m->release();
+        if (it) {
+            while (OSObject *o = it->getNextObject()) {
+                IOService *s = OSDynamicCast(IOService, o);
+                if (!s) continue;
+                OSString *dbg = OSDynamicCast(OSString, s->getProperty("pcidebug"));
+                OSData *ven = OSDynamicCast(OSData, s->getProperty("vendor-id"));
+                if (!dbg || !dbg->isEqualTo("0:4:0") || !ven || ven->getLength() < 2) continue;
+                const uint8_t *vb = static_cast<const uint8_t *>(ven->getBytesNoCopy());
+                if (vb[0] != 0x86 || vb[1] != 0x80) continue;
+                dev = s; dev->retain(); break;
+            }
+            it->release();
+        }
+        if (!dev) {
+            gMmioState = -1;
+        } else {
+            IODeviceMemory *dm = dev->getDeviceMemoryWithIndex(0);
+            if (!dm || dm->getLength() < kMmioRaplNeed) {
+                gMmioState = -2;
+            } else {
+                IOMemoryMap *map = dm->map(kIOMapInhibitCache);
+                if (!map) {
+                    gMmioState = -2;
+                } else {
+                    gMmioPhys = dm->getPhysicalAddress();
+                    gMmioVirt = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+                    const uint32_t unitMmio = mmioRead32(kMmioRaplUnit);
+                    const uint64_t lim = mmioRead64(kMmioRaplLimit);
+                    const uint64_t unitMsr = readMsrHere(kMsrPkgPowerUnit);
+                    if (unitMmio == 0xFFFFFFFFu || lim == ~0ULL || (unitMmio & 0xFu) != (unitMsr & 0xFu) || (unitMsr & 0xFu) == 0) {
+                        map->release(); gMmioVirt = nullptr; gMmioState = -3;
+                        SYSLOG("arlhwp", "MMIO RAPL sanity failed (unit mmio=0x%x msr=0x%llx lim=0x%llx), not used",
+                               unitMmio, unitMsr, lim);
+                    } else {
+                        gMmioMap = map;
+                        __atomic_store_n(&gMmioState, 1, __ATOMIC_RELEASE);
+                        SYSLOG("arlhwp", "MMIO RAPL at phys 0x%llx: 59A0=0x%llx", gMmioPhys, lim);
+                    }
+                }
+            }
+            dev->release();
+        }
+    }
+    const bool ok = (gMmioState == 1);
+    IOLockUnlock(gMmioLock);
+    return ok;
+}
+
+// tau of a PL field (bits 23:17 of the 32-bit half): 2^Y * (1 + Z/4) * time unit, in ms
+static unsigned tauMs(uint32_t half, uint32_t tu) {
+    const uint32_t y = (half >> 17) & 0x1Fu, z = (half >> 22) & 0x3u;
+    if (y + 10 > 63 || tu > 20) return 0;
+    return static_cast<unsigned>(((1ULL << y) * (4u + z) * 1000ULL) >> (tu + 2));
+}
+
+static int mmioPlWrite(int which, int val) {
+    if (val < 5 || val > 120) return EINVAL;
+    if (!mmioEnsure()) { __atomic_store_n(&gMmioErr, 1, __ATOMIC_RELAXED); return ENODEV; }
+    IOLockLock(gMmioLock);
+    const uint64_t before = mmioRead64(kMmioRaplLimit);
+    const uint32_t unit = static_cast<uint32_t>(readMsrHere(kMsrPkgPowerUnit) & 0xFu);
+    __atomic_store_n(&gMmioBefore, before, __ATOMIC_RELAXED);
+    int rc = 0;
+    if (before >> 63) {
+        rc = EPERM; __atomic_store_n(&gMmioErr, 2, __ATOMIC_RELAXED);
+    } else {
+        const uint64_t raw = (static_cast<uint64_t>(val) << unit) & 0x7FFFULL;
+        const int shift = (which == 1) ? 0 : 32;
+        uint64_t v = before & ~(0xFFFFULL << shift);
+        v |= (raw | 0x8000ULL) << shift;
+        *reinterpret_cast<volatile uint64_t *>(gMmioVirt + kMmioRaplLimit) = v;
+        const uint64_t after = mmioRead64(kMmioRaplLimit);
+        __atomic_store_n(&gMmioAfter, after, __ATOMIC_RELAXED);
+        if (((after >> shift) & 0xFFFFULL) != ((v >> shift) & 0xFFFFULL)) {
+            rc = EIO; __atomic_store_n(&gMmioErr, 3, __ATOMIC_RELAXED);
+        } else {
+            __atomic_store_n(&gMmioErr, 0, __ATOMIC_RELAXED);
+            if (which == 1) __atomic_store_n(&gMmioPl1, val, __ATOMIC_RELAXED);
+            else __atomic_store_n(&gMmioPl2, val, __ATOMIC_RELAXED);
+        }
+    }
+    IOLockUnlock(gMmioLock);
+    return rc;
+}
+
+static int sysctlMmioPl1Handler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gMmioPl1, __ATOMIC_RELAXED);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    (void)arg1; (void)arg2;
+    return mmioPlWrite(1, val);
+}
+static int sysctlMmioPl2Handler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gMmioPl2, __ATOMIC_RELAXED);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    (void)arg1; (void)arg2;
+    return mmioPlWrite(2, val);
+}
+
+// one status line for the MMIO limit (and MSR 0x610 tau for comparison)
+static int mmioStatusLine(char *buf, size_t len, uint64_t pl610, uint64_t punit) {
+    const uint32_t pu = static_cast<uint32_t>(punit & 0xFu), tu = static_cast<uint32_t>((punit >> 16) & 0xFu);
+    auto w = [pu](uint64_t raw) -> unsigned { return pu < 16 ? static_cast<unsigned>((raw & 0x7FFFu) >> pu) : 0u; };
+    const unsigned msrTau = tauMs(static_cast<uint32_t>(pl610), tu);
+    if (!mmioEnsure()) {
+        return snprintf(buf, len, "MMIO_RAPL: unavailable (state=%d) MSR_610 tau1=%ums\n",
+                        __atomic_load_n(&gMmioState, __ATOMIC_RELAXED), msrTau);
+    }
+    const uint64_t lim = mmioRead64(kMmioRaplLimit);
+    const uint64_t pl4 = mmioRead64(kMmioRaplPl4);
+    const uint64_t info = mmioRead64(kMmioRaplInfo);
+    const uint32_t lo = static_cast<uint32_t>(lim), hi = static_cast<uint32_t>(lim >> 32);
+    const unsigned m1 = w(lo), m2 = w(hi), r1 = w(pl610), r2 = w(pl610 >> 32);
+    const unsigned e1 = (lo >> 15) & 1u, e2 = (hi >> 15) & 1u;
+    const unsigned eff1 = e1 ? (m1 < r1 ? m1 : r1) : r1, eff2 = e2 ? (m2 < r2 ? m2 : r2) : r2;
+    return snprintf(buf, len,
+        "MMIO_RAPL(59A0)=0x%016llx(PL1=%uW en=%u clamp=%u tau=%ums,PL2=%uW en=%u,lock=%u) PL4(59B0)=0x%llx(%uW) "
+        "INFO(5930)=0x%llx(TDP=%uW) MSR_610 tau1=%ums EFFECTIVE PL1=%uW PL2=%uW mmio_pl1=%d mmio_pl2=%d mmio_err=%d "
+        "mmio_before=0x%llx mmio_after=0x%llx\n",
+        static_cast<unsigned long long>(lim), m1, e1, (lo >> 16) & 1u, tauMs(lo, tu), m2, e2,
+        static_cast<unsigned>(lim >> 63), static_cast<unsigned long long>(pl4), w(pl4),
+        static_cast<unsigned long long>(info), w(info), msrTau, eff1, eff2,
+        __atomic_load_n(&gMmioPl1, __ATOMIC_RELAXED), __atomic_load_n(&gMmioPl2, __ATOMIC_RELAXED),
+        __atomic_load_n(&gMmioErr, __ATOMIC_RELAXED),
+        static_cast<unsigned long long>(__atomic_load_n(&gMmioBefore, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gMmioAfter, __ATOMIC_RELAXED)));
+}
+
 static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
     // Package-scope MSRs are the same from any CPU: read them on whatever CPU runs this syscall. Per-core values
     // come from the hook's cache (lastReq/lastSeen). No IPI, no rendezvous.
@@ -558,7 +721,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     const uint64_t tgt    = readMsrHere(0x1A2);
     const uint64_t now    = mach_absolute_time();
 
-    char *buf = static_cast<char *>(IOMalloc(4096));
+    char *buf = static_cast<char *>(IOMalloc(6144));
     if (!buf) return ENOMEM;
 
     uint32_t powerUnitBits = static_cast<uint32_t>(punit & 0xFu);
@@ -568,8 +731,8 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     uint32_t pl2W   = (powerUnitBits < 16) ? (pl2Raw >> powerUnitBits) : 0;
     uint32_t plLock = static_cast<uint32_t>((pl610 >> 63) & 1u);
 
-    int off = snprintf(buf, 4096,
-        "v1.1.3-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
+    int off = snprintf(buf, 6144,
+        "v1.1.4-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
         "HWP_PKG=0x%08llx(min=%u,max=%u,des=%u,epp=0x%02x) MSR_610=0x%016llx(PL1=%uW,PL2=%uW,lock=%u)\n"
         "POWER_CTL(1FC)=0x%llx PKG_THERM(1B1)=0x%llx LIMIT_REASONS(64F)=0x%llx\n",
         __atomic_load_n(&gHooked, __ATOMIC_RELAXED),
@@ -600,7 +763,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     {
         const uint32_t u = static_cast<uint32_t>(punit & 0xFu);
         auto w = [u](uint64_t raw) -> unsigned { return u < 16 ? static_cast<unsigned>((raw & 0x7FFFu) >> u) : 0u; };
-        off += snprintf(buf + off, static_cast<size_t>(4096 - off),
+        off += snprintf(buf + off, static_cast<size_t>(6144 - off),
             "PSYS(65C)=0x%016llx(PL1=%uW en=%u,PL2=%uW en=%u,lock=%u) VR_CUR(601)=0x%llx(PL4/Icc raw=%u lock=%u) "
             "PKG_INFO(614)=0x%llx(TDP=%uW) TEMP_TGT(1A2)=0x%llx(tjmax=%u off=%u)\n"
             "LIMIT_NOW:%s%s%s%s%s%s%s%s psys_pl=%d psys_err=%d psys_before=0x%llx psys_after=0x%llx\n",
@@ -618,8 +781,9 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
             static_cast<unsigned long long>(__atomic_load_n(&gPsysBefore, __ATOMIC_RELAXED)),
             static_cast<unsigned long long>(__atomic_load_n(&gPsysAfter, __ATOMIC_RELAXED)));
     }
+    off += mmioStatusLine(buf + off, static_cast<size_t>(6144 - off), pl610, punit);
     const uint32_t gen = __atomic_load_n(&gGen, __ATOMIC_RELAXED);
-    for (int i = 0; i < kMaxCpus && off < 3900; i++) {
+    for (int i = 0; i < kMaxCpus && off < 5900; i++) {
         const CoreHwpCap &c = gCaps[i];
         if (!__atomic_load_n(&c.valid, __ATOMIC_ACQUIRE)) continue;
         const char *kind = (c.coreType == 0x40) ? "P " :
@@ -629,7 +793,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
         uint64_t seen = __atomic_load_n(&c.lastSeen, __ATOMIC_RELAXED);
         // mach_absolute_time is ns on x86 (timebase 1/1)
         unsigned long long ageMs = (seen && now > seen) ? (now - seen) / 1000000ULL : 0ULL;
-        off += snprintf(buf + off, static_cast<size_t>(4096 - off),
+        off += snprintf(buf + off, static_cast<size_t>(6144 - off),
             "CPU%02d[%s apic=%02u]: cap(hi=%u,g=%u,e=%u,lo=%u,r100=%u) req(min=%u,max=%u,des=%u,epp=0x%02x,pkg=%u) age=%llums%s\n",
             i, kind, c.apicId,
             c.highest, c.guaranteed, c.efficient, c.lowest, c.maxRatio100Mhz,
@@ -642,13 +806,13 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
             seen ? (__atomic_load_n(&c.seenGen, __ATOMIC_RELAXED) == gen ? "" : " (pending)") : " (no hook call yet)");
     }
 
-    int err = sysctl_handle_string(oidp, buf, 4096, req);
-    IOFree(buf, 4096);
+    int err = sysctl_handle_string(oidp, buf, 6144, req);
+    IOFree(buf, 6144);
     (void)arg1; (void)arg2;
     return err;
 }
 
-static int gVersion = 113;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
+static int gVersion = 114;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
 
 SYSCTL_NODE(_debug, OID_AUTO, hphwp, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
             "Arrow Lake-H XCPM HWP unit scaling fix");
@@ -677,11 +841,20 @@ SYSCTL_PROC(_debug_hphwp, OID_AUTO, max_floor,
             nullptr, 0, sysctlMaxFloorHandler, "I",
             "1 = raise per-core HWP max below the core's highest to highest (drops XCPM per-core caps)");
 SYSCTL_INT(_debug_hphwp, OID_AUTO, version, CTLFLAG_RD | CTLFLAG_LOCKED, &gVersion, 0,
-           "113 = 1.1.3-hp (no runtime mp_rendezvous; PSys readout + psys_pl)");
+           "114 = 1.1.4-hp (no runtime mp_rendezvous; PSys + MMIO RAPL readout, psys_pl, mmio_pl1/2)");
 SYSCTL_PROC(_debug_hphwp, OID_AUTO, psys_pl,
             CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlPsysHandler, "I",
             "-1 = untouched, 0 = clear PSys PL1/PL2 enables, N = PSys PL1=PL2=N W (MSR 0x65C, refused if locked)");
+
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, mmio_pl1,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlMmioPl1Handler, "I",
+            "-1 = untouched, N = MMIO RAPL (00:04.0 BAR0+0x59A0) PL1 = N W, 5..120, refused if locked");
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, mmio_pl2,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlMmioPl2Handler, "I",
+            "-1 = untouched, N = MMIO RAPL (00:04.0 BAR0+0x59A0) PL2 = N W, 5..120, refused if locked");
 
 static bool gSysctlRegistered = false;
 
@@ -696,6 +869,8 @@ static void registerSysctlsOnce() {
     sysctl_register_oid(&sysctl__debug_hphwp_max_floor);
     sysctl_register_oid(&sysctl__debug_hphwp_version);
     sysctl_register_oid(&sysctl__debug_hphwp_psys_pl);
+    sysctl_register_oid(&sysctl__debug_hphwp_mmio_pl1);
+    sysctl_register_oid(&sysctl__debug_hphwp_mmio_pl2);
     gSysctlRegistered = true;
 }
 
@@ -810,6 +985,7 @@ static void pluginStart() {
     v = -1;
     if (PE_parse_boot_argn("arlhwp_epp", &v, sizeof(v))) gEppOverride = (v < 0) ? -1 : ((v > 255) ? 255 : v);
     SYSLOG("arlhwp", "1.1.2-hp per_core=%d epp_override=%d max_floor=%d (sysctl debug.hphwp, no runtime rendezvous)", gPerCore, gEppOverride, gMaxFloor);
+    gMmioLock = IOLockAlloc();
     lilu.onPatcherLoadForce(onPatcherLoad);
 }
 

@@ -3,6 +3,27 @@
 // 无损修正 Arrow Lake-H (Core Ultra 9 285H) 在 macOS XCPM 下的 HWP 性能刻度失配。
 // 保留原生 _xcpm_hwp_enabled、CPUFriend 分档动态 EPP、电池低电量模式与 S0ix 深度睡眠路径。
 //
+// 1.1.2-hp (HP ProBook 4 G1i / Core Ultra 7 255H) changes vs 1.1.1:
+//  * NO mp_rendezvous at runtime. 1.1.1 ran mp_rendezvous_no_intrs from every sysctl handler (status read and
+//    every write); on 2026-12-14 19:10 a plain `sysctl debug.arlhwp` read panicked the machine
+//    ("mp_rv_action() entry: 15 of 16 responses"). Now: writes only update atomics + a generation counter; each core
+//    applies the new setting itself the next time XCPM calls xcpm_set_pstate on it (lazy, in the hook). The status
+//    read uses per-core values each core cached in the hook, plus package-scope MSRs read on the calling CPU.
+//    The only rendezvous left is the one-time capability probe at boot (onPatcherLoad), as in 1.1.1.
+//  * sysctl node renamed debug.arlhwp -> debug.hphwp (so nothing written for 1.1.1 can hit the old, dangerous node)
+//    and writes are root-only (1.1.1 had CTLFLAG_ANYBODY: any user could trigger an all-CPU rendezvous).
+//  * Final per-core enforcement step at the end of every hook call, whoever wrote MSR 0x774 last. On this machine
+//    CpuTopologyRebuild 2.2.0-a2 (ctra2_hwp=auto) byte-patches the HWP pack block inside the same xcpm_set_pstate:
+//    raw max >= 51 becomes 0xFF (which 1.1.1 then ignores, "not an XCPM update") - so 1.1.1's epp_override was lost
+//    on those writes. Now: epp_override (if >= 0) is forced into 0x774 after every call, and
+//  * max_floor (new, default 0): 1 = a per-core max below the core's HWP highest is raised to highest. Measured
+//    2026-12-14 with 1.1.1 + a2: single cores pinned at exactly 2.3 GHz (P, = XCPM per-core max 23 scaled) and one
+//    E module at 1.7 GHz for whole 2 s all-core runs while their neighbours ran 4.1-4.8 GHz. Those are XCPM's own
+//    per-core caps (a2 keeps values < 51 so LPM/thermal caps survive). max_floor=1 drops them; XCPM's LPM and
+//    thermal caps are then ignored too - hardware PL1/PL2/PROCHOT/TjMax still protect. Low Power Mode is never used
+//    on this machine. Test live (safe now): sudo sysctl debug.hphwp.max_floor=1 ; boot-arg arlhwp_maxfloor=1.
+//  * boot-arg arlhwp_epp=<0..255> = initial EPP override (default -1 = keep XCPM/CPUFriend EPP).
+//
 
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_patcher.hpp>
@@ -17,7 +38,9 @@
 
 extern "C" {
     int cpu_number(void);
+    uint64_t mach_absolute_time(void);
     int rdmsr_carefully(uint32_t msr, uint32_t *lo, uint32_t *hi);
+    int wrmsr_carefully(uint32_t msr, uint32_t lo, uint32_t hi);
     void mp_rendezvous_no_intrs(void (*action_func)(void *), void *arg);
 }
 
@@ -42,6 +65,9 @@ struct CoreHwpCap {
     uint32_t apicId;          // CPUID 0x1F EDX
     volatile uint64_t lastRawReq; // 最近一次观测到的原版 XCPM 写入 MSR 0x774 原始值
     volatile uint32_t hasRawReq;
+    volatile uint32_t seenGen;    // 1.1.2-hp: settings generation this core has applied
+    volatile uint64_t lastReq;    // 1.1.2-hp: MSR 0x774 as left by the hook (after fix-up), for status
+    volatile uint64_t lastSeen;   // 1.1.2-hp: mach_absolute_time of that snapshot
 };
 
 static CoreHwpCap gCaps[kMaxCpus] {};
@@ -52,10 +78,14 @@ static volatile uint32_t gXcpmNominalMax = 54;
 static volatile uint32_t gScaleActive    = 0;  // 仅当检测到 cap.highest > nominal 时激活
 
 // 运行时 sysctl 开关
-static int gEnabled     = 1;   // debug.arlhwp.enable (1=启用修正, 0=透明直通原版 XCPM)
-static int gDesiredZero = 1;   // debug.arlhwp.desired_zero (1=单核硬件自主选频[默认M3], 0=按真实刻度缩放每核 desired)
-static int gPerCore     = 1;   // debug.arlhwp.per_core (1=清零 bit42 Package_Control 使 P/E/LP-E 核独立控频, 0=保留原版 pkg 位)
-static int gEppOverride = -1;  // debug.arlhwp.epp_override (-1=保留 XCPM/CPUFriend 分档 EPP, 0..255=在线标定覆写 EPP)
+static int gEnabled     = 1;   // debug.hphwp.enable (1=启用修正, 0=透明直通原版 XCPM)
+static int gDesiredZero = 1;   // debug.hphwp.desired_zero (1=单核硬件自主选频[默认M3], 0=按真实刻度缩放每核 desired)
+static int gPerCore     = 1;   // debug.hphwp.per_core (1=清零 bit42 Package_Control 使 P/E/LP-E 核独立控频, 0=保留原版 pkg 位)
+static int gMaxFloor    = 0;   // debug.hphwp.max_floor (1.1.2-hp: 1 = raise per-core max < HWP highest to highest)
+static int gEppOverride = -1;  // debug.hphwp.epp_override (-1=保留 XCPM/CPUFriend 分档 EPP, 0..255=在线标定覆写 EPP)
+static volatile uint32_t gGen = 1;   // 1.1.2-hp: bumped by every sysctl write; cores catch up lazily in the hook
+static volatile uint64_t gLazyApplied = 0;
+static volatile uint64_t gEnforceFixes = 0;
 
 // 统计与诊断状态
 static volatile uint64_t gHookCalls   = 0;
@@ -326,9 +356,29 @@ static void hookedXcpmSetPstate(uint32_t multiplier) {
         return;
     }
 
-    if (!__atomic_load_n(&gEnabled, __ATOMIC_RELAXED) ||
-        !gXcpmHwpEnabled || *gXcpmHwpEnabled == 0) {
+    if (!gXcpmHwpEnabled || *gXcpmHwpEnabled == 0) {
         orig(multiplier);
+        return;
+    }
+    const int cpu = cpu_number();
+    const bool cpuOk = (cpu >= 0 && cpu < kMaxCpus);
+    const uint32_t gen = __atomic_load_n(&gGen, __ATOMIC_ACQUIRE);
+    const bool stale = cpuOk && __atomic_load_n(&gCaps[cpu].seenGen, __ATOMIC_RELAXED) != gen;
+
+    if (!__atomic_load_n(&gEnabled, __ATOMIC_RELAXED)) {
+        orig(multiplier);
+        if (stale) {
+            // disabled since this core last ran: hand XCPM's own last raw values back to this core (was mode 2 of
+            // the boot/sysctl rendezvous in 1.1.1). Package MSR: whichever core gets here first.
+            if (__atomic_load_n(&gCaps[cpu].hasRawReq, __ATOMIC_ACQUIRE)) {
+                wrmsr64_inline(kMsrHwpRequest, __atomic_load_n(&gCaps[cpu].lastRawReq, __ATOMIC_ACQUIRE));
+            }
+            if (__atomic_load_n(&gHasRawPkg, __ATOMIC_ACQUIRE)) {
+                wrmsr64_inline(kMsrHwpRequestPkg, __atomic_load_n(&gLastRawPkg, __ATOMIC_ACQUIRE));
+            }
+            __atomic_store_n(&gCaps[cpu].seenGen, gen, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&gLazyApplied, 1ULL, __ATOMIC_RELAXED);
+        }
         return;
     }
 
@@ -339,6 +389,36 @@ static void hookedXcpmSetPstate(uint32_t multiplier) {
     orig(multiplier);
 
     applyFixupOnCurrentCore(beforeReq, beforePkg, false);
+    if (stale) {
+        // a setting changed (sysctl write): re-apply from the cached raw XCPM values on this core
+        applyFixupOnCurrentCore(0ULL, 0ULL, true);
+        __atomic_store_n(&gCaps[cpu].seenGen, gen, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gLazyApplied, 1ULL, __ATOMIC_RELAXED);
+    }
+    if (cpuOk && __atomic_load_n(&gCaps[cpu].valid, __ATOMIC_ACQUIRE)) {
+        // final enforcement on this core (see header): EPP override and max floor, whoever wrote 0x774
+        const int epp = __atomic_load_n(&gEppOverride, __ATOMIC_RELAXED);
+        const bool floorOn = __atomic_load_n(&gMaxFloor, __ATOMIC_RELAXED) != 0;
+        if (epp >= 0 || floorOn) {
+            const uint64_t cur = rdmsr64_inline(kMsrHwpRequest);
+            uint64_t want = cur;
+            if (epp >= 0 && epp <= 255) {
+                want = (want & ~0xFF000000ULL) | (static_cast<uint64_t>(epp) << 24);
+            }
+            const uint32_t hi = gCaps[cpu].highest;
+            if (floorOn && hi > 0 && ((want >> 8) & 0xFFu) < hi) {
+                want = (want & ~0xFF00ULL) | (static_cast<uint64_t>(hi) << 8);
+            }
+            if (want != cur) {
+                wrmsr64_inline(kMsrHwpRequest, want);
+                __atomic_fetch_add(&gEnforceFixes, 1ULL, __ATOMIC_RELAXED);
+            }
+        }
+    }
+    if (cpuOk) {
+        __atomic_store_n(&gCaps[cpu].lastReq, rdmsr64_inline(kMsrHwpRequest), __ATOMIC_RELAXED);
+        __atomic_store_n(&gCaps[cpu].lastSeen, mach_absolute_time(), __ATOMIC_RELAXED);
+    }
 }
 
 // mp_rendezvous 回调：采集全核能力并可选立即执行一次 HWP 刷新或恢复原始 XCPM 值
@@ -361,53 +441,16 @@ static void probeAndRefreshPerCpu(void *arg) {
     }
 }
 
-struct LiveSnapshot {
-    uint64_t req[kMaxCpus];
-    uint64_t pkg;
-    uint64_t pl610;
-    uint64_t punit;
-    uint64_t pwrctl, therm, pkgtherm, limits, perfst;   // HP: 0x1FC 0x19C 0x1B1 0x64F 0x198
-    uint8_t  seen[kMaxCpus];
-};
+// 1.1.2-hp: sysctl handlers never cross-call. A write updates the setting and bumps gGen; every core re-applies on
+// its next xcpm_set_pstate (see hookedXcpmSetPstate). Root-only (no CTLFLAG_ANYBODY).
+static inline void bumpGen() { __atomic_fetch_add(&gGen, 1u, __ATOMIC_ACQ_REL); }
 
-static void snapshotPerCpu(void *arg) {
-    auto *snap = static_cast<LiveSnapshot *>(arg);
-    int cpu = cpu_number();
-    probeCurrentCoreCap(cpu);
-    if (cpu < 0 || cpu >= kMaxCpus) return;
-    uint32_t lo = 0, hi = 0;
-    if (rdmsr_carefully(kMsrHwpRequest, &lo, &hi) == 0) {
-        snap->req[cpu] = (static_cast<uint64_t>(hi) << 32) | lo;
-    }
-    snap->seen[cpu] = 1;
-    if (cpu == 0) {
-        if (rdmsr_carefully(kMsrHwpRequestPkg, &lo, &hi) == 0) {
-            snap->pkg = (static_cast<uint64_t>(hi) << 32) | lo;
-        }
-        if (rdmsr_carefully(kMsrPkgPowerLimit, &lo, &hi) == 0) {
-            snap->pl610 = (static_cast<uint64_t>(hi) << 32) | lo;
-        }
-        if (rdmsr_carefully(kMsrPkgPowerUnit, &lo, &hi) == 0) {
-            snap->punit = (static_cast<uint64_t>(hi) << 32) | lo;
-        }
-        /* HP ProBook diagnosis: PROCHOT/thermal/limit reasons (read-only). */
-        if (rdmsr_carefully(0x1FC, &lo, &hi) == 0) snap->pwrctl = (static_cast<uint64_t>(hi) << 32) | lo;
-        if (rdmsr_carefully(0x19C, &lo, &hi) == 0) snap->therm = (static_cast<uint64_t>(hi) << 32) | lo;
-        if (rdmsr_carefully(0x1B1, &lo, &hi) == 0) snap->pkgtherm = (static_cast<uint64_t>(hi) << 32) | lo;
-        if (rdmsr_carefully(0x64F, &lo, &hi) == 0) snap->limits = (static_cast<uint64_t>(hi) << 32) | lo;
-        if (rdmsr_carefully(0x198, &lo, &hi) == 0) snap->perfst = (static_cast<uint64_t>(hi) << 32) | lo;
-    }
-}
-
-// Sysctl 处理函数
 static int sysctlEnableHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
     int val = __atomic_load_n(&gEnabled, __ATOMIC_RELAXED);
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
-        int clamped = val ? 1 : 0;
-        __atomic_store_n(&gEnabled, clamped, __ATOMIC_RELEASE);
-        mp_rendezvous_no_intrs(probeAndRefreshPerCpu,
-                               reinterpret_cast<void *>(static_cast<uintptr_t>(clamped ? 1u : 2u)));
+        __atomic_store_n(&gEnabled, val ? 1 : 0, __ATOMIC_RELEASE);
+        bumpGen();
     }
     (void)arg1; (void)arg2;
     return err;
@@ -417,11 +460,8 @@ static int sysctlDesiredZeroHandler(struct sysctl_oid *oidp, void *arg1, int arg
     int val = __atomic_load_n(&gDesiredZero, __ATOMIC_RELAXED);
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
-        int clamped = val ? 1 : 0;
-        __atomic_store_n(&gDesiredZero, clamped, __ATOMIC_RELEASE);
-        if (__atomic_load_n(&gEnabled, __ATOMIC_RELAXED)) {
-            mp_rendezvous_no_intrs(probeAndRefreshPerCpu, reinterpret_cast<void *>(static_cast<uintptr_t>(1u)));
-        }
+        __atomic_store_n(&gDesiredZero, val ? 1 : 0, __ATOMIC_RELEASE);
+        bumpGen();
     }
     (void)arg1; (void)arg2;
     return err;
@@ -431,11 +471,8 @@ static int sysctlPerCoreHandler(struct sysctl_oid *oidp, void *arg1, int arg2, s
     int val = __atomic_load_n(&gPerCore, __ATOMIC_RELAXED);
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
-        int clamped = val ? 1 : 0;
-        __atomic_store_n(&gPerCore, clamped, __ATOMIC_RELEASE);
-        if (__atomic_load_n(&gEnabled, __ATOMIC_RELAXED)) {
-            mp_rendezvous_no_intrs(probeAndRefreshPerCpu, reinterpret_cast<void *>(static_cast<uintptr_t>(1u)));
-        }
+        __atomic_store_n(&gPerCore, val ? 1 : 0, __ATOMIC_RELEASE);
+        bumpGen();
     }
     (void)arg1; (void)arg2;
     return err;
@@ -447,120 +484,218 @@ static int sysctlEppOverrideHandler(struct sysctl_oid *oidp, void *arg1, int arg
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
         int clamped = (val < 0) ? -1 : ((val > 255) ? 255 : val);
         __atomic_store_n(&gEppOverride, clamped, __ATOMIC_RELEASE);
-        if (__atomic_load_n(&gEnabled, __ATOMIC_RELAXED)) {
-            mp_rendezvous_no_intrs(probeAndRefreshPerCpu, reinterpret_cast<void *>(static_cast<uintptr_t>(1u)));
-        }
+        bumpGen();
     }
     (void)arg1; (void)arg2;
     return err;
 }
 
-static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
-    LiveSnapshot *snap = static_cast<LiveSnapshot *>(IOMalloc(sizeof(LiveSnapshot)));
-    if (!snap) return ENOMEM;
-    bzero(snap, sizeof(LiveSnapshot));
+static int sysctlMaxFloorHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gMaxFloor, __ATOMIC_RELAXED);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        __atomic_store_n(&gMaxFloor, val ? 1 : 0, __ATOMIC_RELEASE);
+        bumpGen();
+    }
+    (void)arg1; (void)arg2;
+    return err;
+}
 
-    mp_rendezvous_no_intrs(snapshotPerCpu, snap);
+static uint64_t readMsrHere(uint32_t msr) {
+    uint32_t lo = 0, hi = 0;
+    if (rdmsr_carefully(msr, &lo, &hi) != 0) return 0;
+    return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+
+// 1.1.3-hp: platform (PSys) power limit, MSR 0x65C. The HP EC lowers it to what the charger can give; when it binds,
+// 0x64F bit 8 (other/EDP) is set and the GPU and CPU are clamped. debug.hphwp.psys_pl: -1 = never written (default),
+// 0 = clear both PSys enables, N = PSys PL1 = PL2 = N W (enabled). One wrmsr_carefully on the calling CPU (package
+// scope), refused when the lock bit is set. No cross-call.
+static volatile int gPsysPl = -1;
+static volatile int gPsysLastErr = 0;
+static volatile uint64_t gPsysBefore = 0, gPsysAfter = 0;
+static int sysctlPsysHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gPsysPl, __ATOMIC_RELAXED);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < -1 || val > 200) return EINVAL;
+    if (val == -1) { __atomic_store_n(&gPsysPl, -1, __ATOMIC_RELAXED); return 0; }
+    uint32_t lo = 0, hi = 0, ulo = 0, uhi = 0;
+    if (rdmsr_carefully(0x65C, &lo, &hi) != 0 || rdmsr_carefully(kMsrPkgPowerUnit, &ulo, &uhi) != 0) {
+        __atomic_store_n(&gPsysLastErr, 1, __ATOMIC_RELAXED); return EIO;
+    }
+    const uint64_t before = (static_cast<uint64_t>(hi) << 32) | lo;
+    __atomic_store_n(&gPsysBefore, before, __ATOMIC_RELAXED);
+    if (before >> 63) { __atomic_store_n(&gPsysLastErr, 2, __ATOMIC_RELAXED); return EPERM; }
+    const uint32_t unit = ulo & 0xFu;
+    if (val == 0) {
+        lo &= ~(1u << 15); hi &= ~(1u << 15);
+    } else {
+        const uint32_t raw = (static_cast<uint32_t>(val) << unit) & 0x7FFFu;
+        lo = (lo & ~0xFFFFu) | raw | (1u << 15);
+        hi = (hi & ~0xFFFFu) | raw | (1u << 15);
+    }
+    if (wrmsr_carefully(0x65C, lo, hi) != 0) { __atomic_store_n(&gPsysLastErr, 3, __ATOMIC_RELAXED); return EIO; }
+    __atomic_store_n(&gPsysAfter, (static_cast<uint64_t>(hi) << 32) | lo, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPsysLastErr, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPsysPl, val, __ATOMIC_RELAXED);
+    (void)arg1; (void)arg2;
+    return 0;
+}
+
+static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+    // Package-scope MSRs are the same from any CPU: read them on whatever CPU runs this syscall. Per-core values
+    // come from the hook's cache (lastReq/lastSeen). No IPI, no rendezvous.
+    const uint64_t pkg    = readMsrHere(kMsrHwpRequestPkg);
+    const uint64_t pl610  = readMsrHere(kMsrPkgPowerLimit);
+    const uint64_t punit  = readMsrHere(kMsrPkgPowerUnit);
+    const uint64_t pwrctl = readMsrHere(0x1FC);
+    const uint64_t pkgth  = readMsrHere(0x1B1);
+    const uint64_t limits = readMsrHere(0x64F);
+    const uint64_t psys   = readMsrHere(0x65C);
+    const uint64_t vrcur  = readMsrHere(0x601);
+    const uint64_t pinfo  = readMsrHere(0x614);
+    const uint64_t tgt    = readMsrHere(0x1A2);
+    const uint64_t now    = mach_absolute_time();
 
     char *buf = static_cast<char *>(IOMalloc(4096));
-    if (!buf) {
-        IOFree(snap, sizeof(LiveSnapshot));
-        return ENOMEM;
-    }
+    if (!buf) return ENOMEM;
 
-    uint32_t powerUnitBits = static_cast<uint32_t>(snap->punit & 0xFu);
-    uint32_t pl1Raw = static_cast<uint32_t>(snap->pl610 & 0x7FFFu);
-    uint32_t pl2Raw = static_cast<uint32_t>((snap->pl610 >> 32) & 0x7FFFu);
+    uint32_t powerUnitBits = static_cast<uint32_t>(punit & 0xFu);
+    uint32_t pl1Raw = static_cast<uint32_t>(pl610 & 0x7FFFu);
+    uint32_t pl2Raw = static_cast<uint32_t>((pl610 >> 32) & 0x7FFFu);
     uint32_t pl1W   = (powerUnitBits < 16) ? (pl1Raw >> powerUnitBits) : 0;
     uint32_t pl2W   = (powerUnitBits < 16) ? (pl2Raw >> powerUnitBits) : 0;
-    uint32_t plLock = static_cast<uint32_t>((snap->pl610 >> 63) & 1u);
+    uint32_t plLock = static_cast<uint32_t>((pl610 >> 63) & 1u);
 
     int off = snprintf(buf, 4096,
-        "hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu\n"
-        "HWP_PKG=0x%08llx(min=%u,max=%u,des=%u,epp=0x%02x) MSR_610=0x%016llx(PL1=%uW,PL2=%uW,lock=%u)\n",
+        "v1.1.3-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
+        "HWP_PKG=0x%08llx(min=%u,max=%u,des=%u,epp=0x%02x) MSR_610=0x%016llx(PL1=%uW,PL2=%uW,lock=%u)\n"
+        "POWER_CTL(1FC)=0x%llx PKG_THERM(1B1)=0x%llx LIMIT_REASONS(64F)=0x%llx\n",
         __atomic_load_n(&gHooked, __ATOMIC_RELAXED),
         __atomic_load_n(&gScaleActive, __ATOMIC_RELAXED),
         __atomic_load_n(&gEnabled, __ATOMIC_RELAXED),
         __atomic_load_n(&gDesiredZero, __ATOMIC_RELAXED),
         __atomic_load_n(&gPerCore, __ATOMIC_RELAXED),
         __atomic_load_n(&gEppOverride, __ATOMIC_RELAXED),
+        __atomic_load_n(&gMaxFloor, __ATOMIC_RELAXED),
         gXcpmHwpEnabled ? *gXcpmHwpEnabled : -1,
         __atomic_load_n(&gPCoreHighest, __ATOMIC_RELAXED),
         __atomic_load_n(&gXcpmNominalMax, __ATOMIC_RELAXED),
         __atomic_load_n(&gHookCalls, __ATOMIC_RELAXED),
         __atomic_load_n(&gReqFixes, __ATOMIC_RELAXED),
         __atomic_load_n(&gPkgFixes, __ATOMIC_RELAXED),
-        static_cast<unsigned long long>(snap->pkg & 0xFFFFFFFFULL),
-        static_cast<unsigned>(snap->pkg & 0xFFu),
-        static_cast<unsigned>((snap->pkg >> 8) & 0xFFu),
-        static_cast<unsigned>((snap->pkg >> 16) & 0xFFu),
-        static_cast<unsigned>((snap->pkg >> 24) & 0xFFu),
-        static_cast<unsigned long long>(snap->pl610),
-        pl1W, pl2W, plLock);
-
-    off += snprintf(buf + off, static_cast<size_t>(4096 - off),
-        "POWER_CTL(1FC)=0x%llx THERM(19C)=0x%llx PKG_THERM(1B1)=0x%llx LIMIT_REASONS(64F)=0x%llx PERF_STATUS(198)=0x%llx ratio=%u\n",
-        static_cast<unsigned long long>(snap->pwrctl), static_cast<unsigned long long>(snap->therm),
-        static_cast<unsigned long long>(snap->pkgtherm), static_cast<unsigned long long>(snap->limits),
-        static_cast<unsigned long long>(snap->perfst), static_cast<unsigned>((snap->perfst >> 8) & 0xFFu));
+        __atomic_load_n(&gEnforceFixes, __ATOMIC_RELAXED),
+        __atomic_load_n(&gGen, __ATOMIC_RELAXED),
+        __atomic_load_n(&gLazyApplied, __ATOMIC_RELAXED),
+        static_cast<unsigned long long>(pkg & 0xFFFFFFFFULL),
+        static_cast<unsigned>(pkg & 0xFFu),
+        static_cast<unsigned>((pkg >> 8) & 0xFFu),
+        static_cast<unsigned>((pkg >> 16) & 0xFFu),
+        static_cast<unsigned>((pkg >> 24) & 0xFFu),
+        static_cast<unsigned long long>(pl610),
+        pl1W, pl2W, plLock,
+        static_cast<unsigned long long>(pwrctl), static_cast<unsigned long long>(pkgth),
+        static_cast<unsigned long long>(limits));
+    {
+        const uint32_t u = static_cast<uint32_t>(punit & 0xFu);
+        auto w = [u](uint64_t raw) -> unsigned { return u < 16 ? static_cast<unsigned>((raw & 0x7FFFu) >> u) : 0u; };
+        off += snprintf(buf + off, static_cast<size_t>(4096 - off),
+            "PSYS(65C)=0x%016llx(PL1=%uW en=%u,PL2=%uW en=%u,lock=%u) VR_CUR(601)=0x%llx(PL4/Icc raw=%u lock=%u) "
+            "PKG_INFO(614)=0x%llx(TDP=%uW) TEMP_TGT(1A2)=0x%llx(tjmax=%u off=%u)\n"
+            "LIMIT_NOW:%s%s%s%s%s%s%s%s psys_pl=%d psys_err=%d psys_before=0x%llx psys_after=0x%llx\n",
+            static_cast<unsigned long long>(psys), w(psys), static_cast<unsigned>((psys >> 15) & 1u),
+            w(psys >> 32), static_cast<unsigned>((psys >> 47) & 1u), static_cast<unsigned>((psys >> 63) & 1u),
+            static_cast<unsigned long long>(vrcur), static_cast<unsigned>(vrcur & 0x1FFFu),
+            static_cast<unsigned>((vrcur >> 31) & 1u),
+            static_cast<unsigned long long>(pinfo), w(pinfo),
+            static_cast<unsigned long long>(tgt), static_cast<unsigned>((tgt >> 16) & 0xFFu),
+            static_cast<unsigned>((tgt >> 24) & 0x3Fu),
+            (limits & 1) ? " prochot" : "", (limits & 2) ? " thermal" : "", (limits & 0x40) ? " vr_therm" : "",
+            (limits & 0x80) ? " vr_tdc" : "", (limits & 0x100) ? " other_edp(pl4/psys/icc)" : "",
+            (limits & 0x400) ? " pl1" : "", (limits & 0x800) ? " pl2" : "", (limits & 0x1000) ? " max_turbo" : "",
+            __atomic_load_n(&gPsysPl, __ATOMIC_RELAXED), __atomic_load_n(&gPsysLastErr, __ATOMIC_RELAXED),
+            static_cast<unsigned long long>(__atomic_load_n(&gPsysBefore, __ATOMIC_RELAXED)),
+            static_cast<unsigned long long>(__atomic_load_n(&gPsysAfter, __ATOMIC_RELAXED)));
+    }
+    const uint32_t gen = __atomic_load_n(&gGen, __ATOMIC_RELAXED);
     for (int i = 0; i < kMaxCpus && off < 3900; i++) {
-        if (!snap->seen[i]) continue;
         const CoreHwpCap &c = gCaps[i];
+        if (!__atomic_load_n(&c.valid, __ATOMIC_ACQUIRE)) continue;
         const char *kind = (c.coreType == 0x40) ? "P " :
                            (c.coreType == 0x20 && c.nativeModel == 0x2) ? "LP" :
                            (c.coreType == 0x20) ? "E " : "? ";
-        uint64_t r = snap->req[i];
+        uint64_t r = __atomic_load_n(&c.lastReq, __ATOMIC_RELAXED);
+        uint64_t seen = __atomic_load_n(&c.lastSeen, __ATOMIC_RELAXED);
+        // mach_absolute_time is ns on x86 (timebase 1/1)
+        unsigned long long ageMs = (seen && now > seen) ? (now - seen) / 1000000ULL : 0ULL;
         off += snprintf(buf + off, static_cast<size_t>(4096 - off),
-            "CPU%02d[%s apic=%02u]: cap(hi=%u,g=%u,e=%u,lo=%u,r100=%u) req(min=%u,max=%u,des=%u,epp=0x%02x,pkg=%u)\n",
+            "CPU%02d[%s apic=%02u]: cap(hi=%u,g=%u,e=%u,lo=%u,r100=%u) req(min=%u,max=%u,des=%u,epp=0x%02x,pkg=%u) age=%llums%s\n",
             i, kind, c.apicId,
             c.highest, c.guaranteed, c.efficient, c.lowest, c.maxRatio100Mhz,
             static_cast<unsigned>(r & 0xFFu),
             static_cast<unsigned>((r >> 8) & 0xFFu),
             static_cast<unsigned>((r >> 16) & 0xFFu),
             static_cast<unsigned>((r >> 24) & 0xFFu),
-            static_cast<unsigned>((r >> 42) & 1u));
+            static_cast<unsigned>((r >> 42) & 1u),
+            seen ? ageMs : 0ULL,
+            seen ? (__atomic_load_n(&c.seenGen, __ATOMIC_RELAXED) == gen ? "" : " (pending)") : " (no hook call yet)");
     }
 
     int err = sysctl_handle_string(oidp, buf, 4096, req);
     IOFree(buf, 4096);
-    IOFree(snap, sizeof(LiveSnapshot));
     (void)arg1; (void)arg2;
     return err;
 }
 
-SYSCTL_NODE(_debug, OID_AUTO, arlhwp, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
+static int gVersion = 113;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
+
+SYSCTL_NODE(_debug, OID_AUTO, hphwp, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
             "Arrow Lake-H XCPM HWP unit scaling fix");
-SYSCTL_PROC(_debug_arlhwp, OID_AUTO, enable,
-            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY,
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, enable,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlEnableHandler, "I",
             "1 = scale XCPM HWP requests to native Arrow Lake units, 0 = stock XCPM");
-SYSCTL_PROC(_debug_arlhwp, OID_AUTO, desired_zero,
-            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY,
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, desired_zero,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlDesiredZeroHandler, "I",
             "0 = scale per-core XCPM desired to native units, 1 = hardware autonomous (Desired=0)");
-SYSCTL_PROC(_debug_arlhwp, OID_AUTO, per_core,
-            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY,
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, per_core,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlPerCoreHandler, "I",
             "1 = clear MSR 0x774 bit 42 Package_Control for per-core P/E/LP-E control, 0 = keep XCPM pkg bit");
-SYSCTL_PROC(_debug_arlhwp, OID_AUTO, epp_override,
-            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY,
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, epp_override,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlEppOverrideHandler, "I",
             "-1 = preserve XCPM/CPUFriend EPP, 0..255 = live override EPP");
-SYSCTL_PROC(_debug_arlhwp, OID_AUTO, status,
-            CTLTYPE_STRING | CTLFLAG_RD,
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, status,
+            CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             nullptr, 0, sysctlStatusHandler, "A",
-            "Per-core HWP capabilities, active MSR 0x774/0x772 and PL1/PL2 telemetry");
+            "Per-core HWP capabilities, cached MSR 0x774 per core, 0x772 and PL1/PL2 telemetry (no cross-call)");
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, max_floor,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlMaxFloorHandler, "I",
+            "1 = raise per-core HWP max below the core's highest to highest (drops XCPM per-core caps)");
+SYSCTL_INT(_debug_hphwp, OID_AUTO, version, CTLFLAG_RD | CTLFLAG_LOCKED, &gVersion, 0,
+           "113 = 1.1.3-hp (no runtime mp_rendezvous; PSys readout + psys_pl)");
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, psys_pl,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlPsysHandler, "I",
+            "-1 = untouched, 0 = clear PSys PL1/PL2 enables, N = PSys PL1=PL2=N W (MSR 0x65C, refused if locked)");
 
 static bool gSysctlRegistered = false;
 
 static void registerSysctlsOnce() {
     if (gSysctlRegistered) return;
-    sysctl_register_oid(&sysctl__debug_arlhwp);
-    sysctl_register_oid(&sysctl__debug_arlhwp_enable);
-    sysctl_register_oid(&sysctl__debug_arlhwp_desired_zero);
-    sysctl_register_oid(&sysctl__debug_arlhwp_per_core);
-    sysctl_register_oid(&sysctl__debug_arlhwp_epp_override);
-    sysctl_register_oid(&sysctl__debug_arlhwp_status);
+    sysctl_register_oid(&sysctl__debug_hphwp);
+    sysctl_register_oid(&sysctl__debug_hphwp_enable);
+    sysctl_register_oid(&sysctl__debug_hphwp_desired_zero);
+    sysctl_register_oid(&sysctl__debug_hphwp_per_core);
+    sysctl_register_oid(&sysctl__debug_hphwp_epp_override);
+    sysctl_register_oid(&sysctl__debug_hphwp_status);
+    sysctl_register_oid(&sysctl__debug_hphwp_max_floor);
+    sysctl_register_oid(&sysctl__debug_hphwp_version);
+    sysctl_register_oid(&sysctl__debug_hphwp_psys_pl);
     gSysctlRegistered = true;
 }
 
@@ -659,7 +794,7 @@ static void onPatcherLoad(void *, KernelPatcher &patcher) {
     gTargetAddr = target;
     __atomic_store_n(&gHooked, 1u, __ATOMIC_RELEASE);
 
-    SYSLOG("arlhwp", "hooked xcpm_set_pstate @ 0x%llx (pcore_hi=%u, nom_max=%u, active=%u)",
+    SYSLOG("arlhwp", "1.1.2-hp hooked xcpm_set_pstate @ 0x%llx (pcore_hi=%u, nom_max=%u, active=%u)",
            target,
            __atomic_load_n(&gPCoreHighest, __ATOMIC_RELAXED),
            __atomic_load_n(&gXcpmNominalMax, __ATOMIC_RELAXED),
@@ -668,6 +803,13 @@ static void onPatcherLoad(void *, KernelPatcher &patcher) {
 
 static void pluginStart() {
     DBGLOG("arlhwp", "ThinkBookHWPFix initializing");
+    int v = 0;
+    if (PE_parse_boot_argn("arlhwp_percore", &v, sizeof(v))) gPerCore = v ? 1 : 0;
+    v = 0;
+    if (PE_parse_boot_argn("arlhwp_maxfloor", &v, sizeof(v))) gMaxFloor = v ? 1 : 0;
+    v = -1;
+    if (PE_parse_boot_argn("arlhwp_epp", &v, sizeof(v))) gEppOverride = (v < 0) ? -1 : ((v > 255) ? 255 : v);
+    SYSLOG("arlhwp", "1.1.2-hp per_core=%d epp_override=%d max_floor=%d (sysctl debug.hphwp, no runtime rendezvous)", gPerCore, gEppOverride, gMaxFloor);
     lilu.onPatcherLoadForce(onPatcherLoad);
 }
 

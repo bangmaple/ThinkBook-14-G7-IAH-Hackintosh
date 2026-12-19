@@ -60,6 +60,9 @@
 //        call, gets one request: min kept, max = HWP highest, desired 0 (autonomous), EPP = epp_override (or kept),
 //        bit 42 clear. Afterwards one rdmsr per call; rewrite only if something else changed 0x774. XCPM per-core
 //        caps (LPM/thermal) no longer apply - PL1/PL2/PROCHOT/TjMax still do. Default off.
+//  * 1.2.0-hp (core-monitor-perf 2026-12-16): opt-in root-only sysctls pl3 (MSR 0x615), pl4 (AC only, MSR 0x601 +
+//    MCHBAR 0x59B0, <= 127 W), bdprochot (MSR 0x1FC bit 0, lazy per core in the hook, 2 s temperature guard while off,
+//    -hphwpnobdp kill switch), bd_templimit; status line TS:. Nothing is written unless those sysctls are written.
 //  * boot-arg arlhwp_epp=<0..255> = initial EPP override (default -1 = keep XCPM/CPUFriend EPP).
 //
 
@@ -395,12 +398,14 @@ static void applyFixupOnCurrentCore(uint64_t beforeReq, uint64_t beforePkg, bool
     }
 }
 
+static void bdMaybeApplyHere();   // 1.2.0-hp
 // 被 Lilu routeFunctionShort 挂接的热路径包装函数
 static void hookedXcpmSetPstate(uint32_t multiplier) {
     XcpmSetPstateFn orig = __atomic_load_n(&gOrigXcpmSetPstate, __ATOMIC_ACQUIRE);
     if (!orig) {
         return;
     }
+    bdMaybeApplyHere();   // 1.2.0-hp: BD PROCHOT request (one atomic load when nothing is pending)
 
     if (gXcpmOff && gXcpmHwpEnabled && !__atomic_load_n(&gEnabled, __ATOMIC_RELAXED) && *gXcpmHwpEnabled == 0) {
         *gXcpmHwpEnabled = 1;   // 1.1.9: enable=0 with takeover -> hand HWP back to XCPM at once
@@ -890,6 +895,7 @@ static volatile uint64_t gSqSleeps = 0, gSqWakes = 0, gSqCancelled = 0, gSqSkipp
 static IONotifier *gSqNotifier = nullptr;
 static volatile int gSqState = 0;           // 0 not tried, 1 registered, -1 no root domain yet, -2 register failed
 static void sqRegisterOnce();
+static void tsPlTick();   // 1.2.0-hp
 static void plArm(uint32_t sec) {
     if (__atomic_load_n(&gSysAsleep, __ATOMIC_ACQUIRE)) { __atomic_fetch_add(&gSqSkippedArm, 1ULL, __ATOMIC_RELAXED); return; }
     uint64_t deadline = 0;
@@ -909,6 +915,7 @@ static void plEnforce(thread_call_param_t, thread_call_param_t) {
     sqRegisterOnce();   // 1.1.9: root domain exists by the first tick (20 s after start)
     if (__atomic_load_n(&gSysAsleep, __ATOMIC_ACQUIRE)) return;   // fired while going to sleep: re-armed on wake
     msrPlReapplyHere();
+    tsPlTick();   // 1.2.0-hp: PL3 / AC PL4 targets
     const int m1 = __atomic_load_n(&gMmioPl1, __ATOMIC_RELAXED), m2 = __atomic_load_n(&gMmioPl2, __ATOMIC_RELAXED);
     if ((m1 > 0 || m2 > 0) && __atomic_load_n(&gMmioErr, __ATOMIC_RELAXED) != 2 && mmioEnsure()) {
         if (m2 > 0 && !mmioFieldIs(2, m2) && mmioPlWrite(2, m2) == 0) __atomic_fetch_add(&gMmioReapply, 1ULL, __ATOMIC_RELAXED);
@@ -1348,6 +1355,263 @@ static int sysctlEdpHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struc
     IOFree(buf, kLen);
     return err;
 }
+// ===================================================================================================================
+// 1.2.0-hp (core-monitor-perf 2026-12-16): ThrottleStop-style knobs for CoreMonitor's privileged helper. All opt-in,
+// root-only sysctls; nothing is written unless one of them is written. No IPI / rendezvous.
+//  * debug.hphwp.pl3: MSR 0x615 PL3 (package scope). -1 = untouched (default), 0 = clear the enable bit,
+//    N = 40..200 W (enable set; time window/duty bits kept as the firmware left them). Refused if lock bit 31 is set,
+//    verified by read-back (EIO if the write did not stick). Re-applied by the 30 s PL tick if firmware rewrote it.
+//  * debug.hphwp.pl4: MSR 0x601 PL4 + MCHBAR 0x59B0 on AC only. -1 = untouched (default), N = 40..127 W
+//    (127 W = 0x3F8, the highest value the HP firmware itself programs; never raised above that: PL4 is the VR/EDP peak
+//    limit). Refused on battery (EBUSY: dc_pl4 with its battery-current budget owns PL4 there). Read-back verified.
+//  * debug.hphwp.bdprochot: MSR 0x1FC bit 0 (bi-directional PROCHOT input). 1 = enabled (default, firmware state),
+//    0 = ignore external PROCHOT# (EC/VR requests). The CPU's own TjMax thermal control and critical-temperature
+//    shutdown are NOT affected. Applied lazily per core inside the next xcpm_set_pstate call on that core (works
+//    whether 0x1FC is package or core scoped; no IPI). While disabled a 2 s guard thread_call (a) re-enables it when
+//    the package temperature reaches debug.hphwp.bd_templimit (80..100 C, default 95) and (b) re-applies the request
+//    when firmware (wake, AC/DC SMI) flipped the bit back. Sleep: guard cancelled on WillSleep; on wake the request is
+//    re-applied. Kill switch boot-arg -hphwpnobdp: writes of 0 are refused (EPERM).
+//  * status line "TS:" with PL3/PL4/BD PROCHOT/0x1B1/0x19C decoded.
+// ===================================================================================================================
+static volatile int gPl3 = -1, gPl3Err = 0;
+static volatile int gPl4Ac = -1, gPl4Err = 0;
+static volatile uint64_t gPl3Reapply = 0, gPl4Reapply = 0;
+constexpr int kPl4AcMax = 127;
+static volatile int gBdReq = 1;              // requested BD PROCHOT state (1 = enabled = firmware default)
+static volatile int gBdTempLimit = 95;
+static volatile int gBdKill = 0;             // -hphwpnobdp
+static volatile uint32_t gBdGen = 0;         // bumped on every request change / re-check; 0 = never requested
+static volatile uint32_t gBdSeen[kMaxCpus] = {};
+static volatile uint32_t gBdCore[kMaxCpus] = {};   // low 32 bits of 0x1FC after the last apply on that core (+1<<31 = valid)
+static volatile uint64_t gBdWrites = 0, gBdWriteErr = 0, gBdTrips = 0, gBdReapply = 0, gBdTicks = 0;
+static volatile int gBdLastTripC = 0;
+static thread_call_t gBdCall = nullptr;
+
+static int pkgTempC() {   // package temperature from 0x1B1 readout and 0x1A2 TjMax; -1 if unknown
+    const uint64_t th = readMsrHere(0x1B1), tg = readMsrHere(0x1A2);
+    const int tj = static_cast<int>((tg >> 16) & 0xFFu);
+    if (tj < 50) return -1;   // a failed read (0) gives temp = TjMax -> guard trips (safe direction)
+    return tj - static_cast<int>((th >> 16) & 0x7Fu);
+}
+
+// called at the top of every hooked xcpm_set_pstate: one atomic load unless a BD request is pending for this core
+static void bdMaybeApplyHere() {
+    const uint32_t g = __atomic_load_n(&gBdGen, __ATOMIC_ACQUIRE);
+    if (g == 0) return;
+    const int cpu = cpu_number();
+    if (cpu < 0 || cpu >= kMaxCpus || __atomic_load_n(&gBdSeen[cpu], __ATOMIC_RELAXED) == g) return;
+    __atomic_store_n(&gBdSeen[cpu], g, __ATOMIC_RELAXED);
+    uint32_t lo = 0, hi = 0;
+    if (rdmsr_carefully(0x1FC, &lo, &hi) != 0) { __atomic_fetch_add(&gBdWriteErr, 1ULL, __ATOMIC_RELAXED); return; }
+    const uint32_t want = __atomic_load_n(&gBdReq, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    if ((lo & 1u) != want) {
+        const uint32_t nlo = (lo & ~1u) | want;
+        if (wrmsr_carefully(0x1FC, nlo, hi) != 0 || rdmsr_carefully(0x1FC, &lo, &hi) != 0 || (lo & 1u) != want) {
+            __atomic_fetch_add(&gBdWriteErr, 1ULL, __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&gBdWrites, 1ULL, __ATOMIC_RELAXED);
+        }
+    }
+    __atomic_store_n(&gBdCore[cpu], (lo & 0x7FFFFFFFu) | 0x80000000u, __ATOMIC_RELAXED);
+}
+static inline void bdBump() {
+    uint32_t n = __atomic_add_fetch(&gBdGen, 1u, __ATOMIC_ACQ_REL);
+    if (n == 0) __atomic_store_n(&gBdGen, 1u, __ATOMIC_RELEASE);
+}
+static void bdArm(uint32_t sec) {
+    if (!gBdCall) return;
+    if (__atomic_load_n(&gSysAsleep, __ATOMIC_ACQUIRE)) return;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(sec, 1000000000ULL, &deadline);
+    thread_call_enter_delayed(gBdCall, deadline);
+}
+static void bdGuard(thread_call_param_t, thread_call_param_t) {
+    if (__atomic_load_n(&gSysAsleep, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&gBdReq, __ATOMIC_ACQUIRE)) return;            // enabled: guard not needed
+    __atomic_fetch_add(&gBdTicks, 1ULL, __ATOMIC_RELAXED);
+    const int t = pkgTempC();
+    if (t >= __atomic_load_n(&gBdTempLimit, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&gBdReq, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&gBdLastTripC, t, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&gBdTrips, 1ULL, __ATOMIC_RELAXED);
+        bdBump();
+        SYSLOG("arlhwp", "1.2.0-hp BD PROCHOT re-enabled: package %d C >= limit %d C", t, gBdTempLimit);
+        return;
+    }
+    // firmware (wake / AC-DC SMI) may have set the bit again: re-check on every core
+    if ((readMsrHere(0x1FC) & 1ULL) != 0) { __atomic_fetch_add(&gBdReapply, 1ULL, __ATOMIC_RELAXED); bdBump(); }
+    bdArm(2);
+}
+static int sysctlBdHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gBdReq, __ATOMIC_RELAXED);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    (void)arg1; (void)arg2;
+    if (val != 0 && val != 1) return EINVAL;
+    if (val == 0) {
+        if (gBdKill) return EPERM;
+        if (!gBdCall) return ENODEV;
+        uint32_t lo = 0, hi = 0;
+        if (rdmsr_carefully(0x1FC, &lo, &hi) != 0) return EIO;
+        const int t = pkgTempC();
+        if (t < 0 || t >= __atomic_load_n(&gBdTempLimit, __ATOMIC_RELAXED) - 5) return EBUSY;   // too hot / unknown
+    }
+    __atomic_store_n(&gBdReq, val, __ATOMIC_RELEASE);
+    bdBump();
+    if (val == 0) bdArm(2);
+    return 0;
+}
+static int sysctlBdLimitHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gBdTempLimit, __ATOMIC_RELAXED);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    (void)arg1; (void)arg2;
+    if (val < 80 || val > 100) return EINVAL;
+    __atomic_store_n(&gBdTempLimit, val, __ATOMIC_RELAXED);
+    return 0;
+}
+
+// PL3 (0x615): bits 14:0 power, 15 enable, 23:17 window, 30:24 duty, 31 lock
+static int pl3Apply(int val) {
+    uint32_t lo = 0, hi = 0, ulo = 0, uhi = 0;
+    if (rdmsr_carefully(0x615, &lo, &hi) != 0 || rdmsr_carefully(kMsrPkgPowerUnit, &ulo, &uhi) != 0) return 1;
+    if (lo >> 31) return 2;
+    const uint32_t unit = ulo & 0xFu;
+    uint32_t nlo;
+    if (val == 0) nlo = lo & ~0x8000u;
+    else nlo = (lo & ~0xFFFFu) | ((static_cast<uint32_t>(val) << unit) & 0x7FFFu) | 0x8000u;
+    if (nlo == lo) return 0;
+    if (wrmsr_carefully(0x615, nlo, hi) != 0) return 3;
+    uint32_t alo = 0, ahi = 0;
+    if (rdmsr_carefully(0x615, &alo, &ahi) != 0 || (alo & 0xFFFFu) != (nlo & 0xFFFFu)) return 4;
+    return 0;
+}
+static int sysctlPl3Handler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gPl3, __ATOMIC_RELAXED);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    (void)arg1; (void)arg2;
+    if (val == -1) { __atomic_store_n(&gPl3, -1, __ATOMIC_RELAXED); return 0; }
+    if (val != 0 && (val < 40 || val > 200)) return EINVAL;
+    const int rc = pl3Apply(val);
+    __atomic_store_n(&gPl3Err, rc, __ATOMIC_RELAXED);
+    if (rc == 0) { __atomic_store_n(&gPl3, val, __ATOMIC_RELAXED); return 0; }
+    return rc == 2 ? EPERM : EIO;
+}
+
+// PL4 on AC (see header). Caller holds gDcLock (order gDcLock -> gMmioLock, same as dcTickLocked).
+static int pl4AcApplyLocked(int val, bool *onBattery) {
+    BattInfo b; readBattery(b);
+    *onBattery = (b.ok && b.ext == 0);
+    if (*onBattery) return 7;
+    const uint32_t unit = static_cast<uint32_t>(readMsrHere(kMsrPkgPowerUnit) & 0xFu);
+    if (unit == 0 || unit > 6) return 6;
+    const uint32_t raw = (static_cast<uint32_t>(val) << unit) & 0x1FFFu;
+    if ((readMsrHere(0x601) & 0x1FFFu) == raw) return 0;
+    (void)mmioEnsure();
+    return pl4WriteRaw(raw);
+}
+static int sysctlPl4Handler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gPl4Ac, __ATOMIC_RELAXED);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    (void)arg1; (void)arg2;
+    if (val == -1) { __atomic_store_n(&gPl4Ac, -1, __ATOMIC_RELAXED); return 0; }
+    if (val < 40 || val > kPl4AcMax) return EINVAL;
+    if (!gDcLock) return ENODEV;
+    bool batt = false;
+    IOLockLock(gDcLock);
+    const int rc = pl4AcApplyLocked(val, &batt);
+    IOLockUnlock(gDcLock);
+    __atomic_store_n(&gPl4Err, rc, __ATOMIC_RELAXED);
+    if (rc == 7) return EBUSY;
+    if (rc == 0) { __atomic_store_n(&gPl4Ac, val, __ATOMIC_RELAXED); return 0; }
+    return rc == 2 ? EPERM : EIO;
+}
+
+// from plEnforce (30 s, thread context): re-apply PL3 / AC PL4 targets if firmware rewrote them
+static void tsPlTick() {
+    const int p3 = __atomic_load_n(&gPl3, __ATOMIC_RELAXED);
+    if (p3 >= 0 && __atomic_load_n(&gPl3Err, __ATOMIC_RELAXED) != 2) {
+        uint32_t lo = 0, hi = 0;
+        if (rdmsr_carefully(0x615, &lo, &hi) == 0) {
+            const uint32_t unit = static_cast<uint32_t>(readMsrHere(kMsrPkgPowerUnit) & 0xFu);
+            const bool ok = (p3 == 0) ? !(lo & 0x8000u)
+                                      : ((lo & 0xFFFFu) == (((static_cast<uint32_t>(p3) << unit) & 0x7FFFu) | 0x8000u));
+            if (!ok) {
+                const int rc = pl3Apply(p3);
+                __atomic_store_n(&gPl3Err, rc, __ATOMIC_RELAXED);
+                if (rc == 0) __atomic_fetch_add(&gPl3Reapply, 1ULL, __ATOMIC_RELAXED);
+            }
+        }
+    }
+    const int p4 = __atomic_load_n(&gPl4Ac, __ATOMIC_RELAXED);
+    if (p4 > 0 && gDcLock && __atomic_load_n(&gPl4Err, __ATOMIC_RELAXED) != 2) {
+        bool batt = false;
+        const uint64_t before = readMsrHere(0x601) & 0x1FFFu;
+        IOLockLock(gDcLock);
+        const int rc = pl4AcApplyLocked(p4, &batt);
+        IOLockUnlock(gDcLock);
+        if (rc != 7) {
+            __atomic_store_n(&gPl4Err, rc, __ATOMIC_RELAXED);
+            if (rc == 0 && (readMsrHere(0x601) & 0x1FFFu) != before) __atomic_fetch_add(&gPl4Reapply, 1ULL, __ATOMIC_RELAXED);
+        }
+    }
+}
+
+static void tsWake() {   // from the sleep notifier on wake (non-blocking)
+    if (__atomic_load_n(&gBdGen, __ATOMIC_ACQUIRE) == 0) return;
+    bdBump();                                            // every core re-applies the request at its next p-state call
+    if (!__atomic_load_n(&gBdReq, __ATOMIC_ACQUIRE)) bdArm(2);
+}
+static void tsSleep() {
+    if (gBdCall) thread_call_cancel(gBdCall);
+}
+static void tsStart() {
+    if (checkKernelArgument("-hphwpnobdp")) gBdKill = 1;
+    gBdCall = thread_call_allocate(bdGuard, nullptr);
+}
+
+static int tsStatusLine(char *buf, size_t len) {
+    const uint64_t p615 = readMsrHere(0x615), p601 = readMsrHere(0x601), punit = readMsrHere(kMsrPkgPowerUnit);
+    const uint64_t p1fc = readMsrHere(0x1FC), th = readMsrHere(0x1B1), cth = readMsrHere(0x19C), lim = readMsrHere(0x64F);
+    const uint32_t u = static_cast<uint32_t>(punit & 0xFu);
+    auto w = [u](uint64_t raw) -> unsigned { return u < 16 ? static_cast<unsigned>((raw & 0x7FFFu) >> u) : 0u; };
+    uint32_t mask = 0, known = 0;
+    for (int i = 0; i < kMaxCpus && i < 32; i++) {
+        const uint32_t c = __atomic_load_n(&gBdCore[i], __ATOMIC_RELAXED);
+        if (c & 0x80000000u) { known |= (1u << i); if (c & 1u) mask |= (1u << i); }
+    }
+    uint64_t mmioPl4 = ~0ULL;
+    if (__atomic_load_n(&gMmioState, __ATOMIC_ACQUIRE) == 1 && gMmioLock) {
+        IOLockLock(gMmioLock); mmioPl4 = mmioRead64(kMmioRaplPl4); IOLockUnlock(gMmioLock);
+    }
+    return snprintf(buf, len,
+        "TS: v=120 PL3(615)=0x%llx(%uW en=%u lock=%u) pl3=%d pl3_err=%d pl3_reapply=%llu | PL4(601)=%uW lock=%u mmio59B0=%uW pl4_ac=%d pl4_err=%d pl4_reapply=%llu max=%dW | "
+        "BDPROCHOT(1FC bit0)=%u here req=%d kill=%d templimit=%d tripped=%llu last_trip=%dC writes=%llu err=%llu reapply=%llu ticks=%llu core_known=0x%x core_bd=0x%x | "
+        "PKG_THERM(1B1)=0x%llx[%s%s%s%s%s pkg=%dC] CORE_THERM(19C)=0x%llx[%s%s%s%s] PERF_LIMIT(64F)=0x%llx\n",
+        static_cast<unsigned long long>(p615), w(p615), static_cast<unsigned>((p615 >> 15) & 1u), static_cast<unsigned>((p615 >> 31) & 1u),
+        __atomic_load_n(&gPl3, __ATOMIC_RELAXED), __atomic_load_n(&gPl3Err, __ATOMIC_RELAXED),
+        static_cast<unsigned long long>(__atomic_load_n(&gPl3Reapply, __ATOMIC_RELAXED)),
+        u < 16 ? static_cast<unsigned>((p601 & 0x1FFFu) >> u) : 0u, static_cast<unsigned>((p601 >> 31) & 1u),
+        (mmioPl4 == ~0ULL || u >= 16) ? 0u : static_cast<unsigned>((mmioPl4 & 0x1FFFu) >> u),
+        __atomic_load_n(&gPl4Ac, __ATOMIC_RELAXED), __atomic_load_n(&gPl4Err, __ATOMIC_RELAXED),
+        static_cast<unsigned long long>(__atomic_load_n(&gPl4Reapply, __ATOMIC_RELAXED)), kPl4AcMax,
+        static_cast<unsigned>(p1fc & 1u), __atomic_load_n(&gBdReq, __ATOMIC_RELAXED), gBdKill,
+        __atomic_load_n(&gBdTempLimit, __ATOMIC_RELAXED),
+        static_cast<unsigned long long>(__atomic_load_n(&gBdTrips, __ATOMIC_RELAXED)), __atomic_load_n(&gBdLastTripC, __ATOMIC_RELAXED),
+        static_cast<unsigned long long>(__atomic_load_n(&gBdWrites, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gBdWriteErr, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gBdReapply, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gBdTicks, __ATOMIC_RELAXED)), known, mask,
+        static_cast<unsigned long long>(th),
+        (th & 1) ? " THERMAL" : "", (th & 4) ? " PROCHOT" : "", (th & 0x400) ? " PL" : "",
+        (th & 0x8) ? " prochot_log" : "", (th & 0x800) ? " pl_log" : "", pkgTempC(),
+        static_cast<unsigned long long>(cth),
+        (cth & 1) ? " THERMAL" : "", (cth & 4) ? " PROCHOT" : "", (cth & 0x8) ? " prochot_log" : "", (cth & 0x2) ? " therm_log" : "",
+        static_cast<unsigned long long>(lim));
+}
+
 // 1.1.9: system sleep/wake notifier (root domain general interest; same channel registerSleepWakeInterest uses).
 // Handler only flips a flag and cancels/arms thread_calls (non-blocking). Leaving notify->returnValue at 0 acks at once.
 static IOReturn sqHandler(void *, void *, UInt32 type, IOService *, void *, vm_size_t) {
@@ -1357,6 +1621,7 @@ static IOReturn sqHandler(void *, void *, UInt32 type, IOService *, void *, vm_s
         __atomic_fetch_add(&gSqSleeps, 1ULL, __ATOMIC_RELAXED);
         if (gPlCall && thread_call_cancel(gPlCall)) __atomic_fetch_add(&gSqCancelled, 1ULL, __ATOMIC_RELAXED);
         if (gDcCall && thread_call_cancel(gDcCall)) __atomic_fetch_add(&gSqCancelled, 1ULL, __ATOMIC_RELAXED);
+        tsSleep();
         break;
     case kIOMessageSystemWillPowerOn:
     case kIOMessageSystemHasPoweredOn:
@@ -1364,6 +1629,7 @@ static IOReturn sqHandler(void *, void *, UInt32 type, IOService *, void *, vm_s
             __atomic_fetch_add(&gSqWakes, 1ULL, __ATOMIC_RELAXED);
             if (gPlCall) plArm(2);
             if (gDcCall && (__atomic_load_n(&gDcPl4Target, __ATOMIC_RELAXED) > 0 || gDcApplied)) dcArm(3);
+            tsWake();
         }
         break;
     default:
@@ -1410,7 +1676,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     const uint64_t tgt    = readMsrHere(0x1A2);
     const uint64_t now    = mach_absolute_time();
 
-    char *buf = static_cast<char *>(IOMalloc(6144));
+    char *buf = static_cast<char *>(IOMalloc(8192));
     if (!buf) return ENOMEM;
 
     uint32_t powerUnitBits = static_cast<uint32_t>(punit & 0xFu);
@@ -1420,8 +1686,8 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     uint32_t pl2W   = (powerUnitBits < 16) ? (pl2Raw >> powerUnitBits) : 0;
     uint32_t plLock = static_cast<uint32_t>((pl610 >> 63) & 1u);
 
-    int off = snprintf(buf, 6144,
-        "v1.1.9-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
+    int off = snprintf(buf, 8192,
+        "v1.2.0-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
         "HWP_PKG=0x%08llx(min=%u,max=%u,des=%u,epp=0x%02x) MSR_610=0x%016llx(PL1=%uW,PL2=%uW,lock=%u)\n"
         "POWER_CTL(1FC)=0x%llx PKG_THERM(1B1)=0x%llx LIMIT_REASONS(64F)=0x%llx\n",
         __atomic_load_n(&gHooked, __ATOMIC_RELAXED),
@@ -1452,7 +1718,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     {
         const uint32_t u = static_cast<uint32_t>(punit & 0xFu);
         auto w = [u](uint64_t raw) -> unsigned { return u < 16 ? static_cast<unsigned>((raw & 0x7FFFu) >> u) : 0u; };
-        off += snprintf(buf + off, static_cast<size_t>(6144 - off),
+        off += snprintf(buf + off, static_cast<size_t>(8192 - off),
             "PSYS(65C)=0x%016llx(PL1=%uW en=%u,PL2=%uW en=%u,lock=%u) VR_CUR(601)=0x%llx(PL4 raw=%u =%uW lock=%u) "
             "PKG_INFO(614)=0x%llx(TDP=%uW) TEMP_TGT(1A2)=0x%llx(tjmax=%u off=%u)\n"
             "LIMIT_NOW:%s%s%s%s%s%s%s%s psys_pl=%d psys_err=%d psys_before=0x%llx psys_after=0x%llx\n",
@@ -1470,7 +1736,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
             static_cast<unsigned long long>(__atomic_load_n(&gPsysBefore, __ATOMIC_RELAXED)),
             static_cast<unsigned long long>(__atomic_load_n(&gPsysAfter, __ATOMIC_RELAXED)));
     }
-    off += snprintf(buf + off, static_cast<size_t>(6144 - off),
+    off += snprintf(buf + off, static_cast<size_t>(8192 - off),
         "MSR_PL: msr_pl1=%d msr_pl2=%d err=%d before=0x%016llx after=0x%016llx reapply=%llu boot_pl1=%d boot_pl2=%d mmio_reapply=%llu ticks=%llu\n",
         __atomic_load_n(&gMsrPl1, __ATOMIC_RELAXED), __atomic_load_n(&gMsrPl2, __ATOMIC_RELAXED),
         __atomic_load_n(&gMsrPlErr, __ATOMIC_RELAXED),
@@ -1480,21 +1746,22 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
         __atomic_load_n(&gBootPl1, __ATOMIC_RELAXED), __atomic_load_n(&gBootPl2, __ATOMIC_RELAXED),
         static_cast<unsigned long long>(__atomic_load_n(&gMmioReapply, __ATOMIC_RELAXED)),
         static_cast<unsigned long long>(__atomic_load_n(&gPlTicks, __ATOMIC_RELAXED)));
-    off += mmioStatusLine(buf + off, static_cast<size_t>(6144 - off), pl610, punit);
-    if (off < 5000) off += dcStatusLine(buf + off, static_cast<size_t>(6144 - off));
-    if (off < 5600) {
-        int n = snprintf(buf + off, static_cast<size_t>(6144 - off),
+    off += mmioStatusLine(buf + off, static_cast<size_t>(8192 - off), pl610, punit);
+    if (off < 7000) off += dcStatusLine(buf + off, static_cast<size_t>(8192 - off));
+    if (off < 7400) {
+        int n = snprintf(buf + off, static_cast<size_t>(8192 - off),
             "SLEEPQ: on=%d state=%d asleep=%d sleeps=%llu wakes=%llu cancelled=%llu skipped_arm=%llu batt_cached=%d\n"
             "XCPMOFF: on=%d xcpm_hwp_flag=%d takeover_calls=%llu takeover_writes=%llu\n",
             gSleepQ, gSqState, gSysAsleep, static_cast<unsigned long long>(gSqSleeps), static_cast<unsigned long long>(gSqWakes),
             static_cast<unsigned long long>(gSqCancelled), static_cast<unsigned long long>(gSqSkippedArm), gBattSvc != nullptr,
             gXcpmOff, gXcpmHwpEnabled ? *gXcpmHwpEnabled : -1, static_cast<unsigned long long>(gTakeoverCalls),
             static_cast<unsigned long long>(gTakeoverWrites));
-        if (n > 0) off += (n < 6144 - off) ? n : (6144 - off - 1);
+        if (n > 0) off += (n < 8192 - off) ? n : (8192 - off - 1);
     }
-    if (off < 5000) off += extraStatusLine(buf + off, static_cast<size_t>(6144 - off));
+    if (off < 7000) off += extraStatusLine(buf + off, static_cast<size_t>(8192 - off));
+    if (off < 7000) off += tsStatusLine(buf + off, static_cast<size_t>(8192 - off));   // 1.2.0-hp
     const uint32_t gen = __atomic_load_n(&gGen, __ATOMIC_RELAXED);
-    for (int i = 0; i < kMaxCpus && off < 5900; i++) {
+    for (int i = 0; i < kMaxCpus && off < 7700; i++) {
         const CoreHwpCap &c = gCaps[i];
         if (!__atomic_load_n(&c.valid, __ATOMIC_ACQUIRE)) continue;
         const char *kind = (c.coreType == 0x40) ? "P " :
@@ -1504,7 +1771,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
         uint64_t seen = __atomic_load_n(&c.lastSeen, __ATOMIC_RELAXED);
         // mach_absolute_time is ns on x86 (timebase 1/1)
         unsigned long long ageMs = (seen && now > seen) ? (now - seen) / 1000000ULL : 0ULL;
-        off += snprintf(buf + off, static_cast<size_t>(6144 - off),
+        off += snprintf(buf + off, static_cast<size_t>(8192 - off),
             "CPU%02d[%s apic=%02u]: cap(hi=%u,g=%u,e=%u,lo=%u,r100=%u) req(min=%u,max=%u,des=%u,epp=0x%02x,pkg=%u) age=%llums%s\n",
             i, kind, c.apicId,
             c.highest, c.guaranteed, c.efficient, c.lowest, c.maxRatio100Mhz,
@@ -1517,13 +1784,13 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
             seen ? (__atomic_load_n(&c.seenGen, __ATOMIC_RELAXED) == gen ? "" : " (pending)") : " (no hook call yet)");
     }
 
-    int err = sysctl_handle_string(oidp, buf, 6144, req);
-    IOFree(buf, 6144);
+    int err = sysctl_handle_string(oidp, buf, 8192, req);
+    IOFree(buf, 8192);
     (void)arg1; (void)arg2;
     return err;
 }
 
-static int gVersion = 119;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
+static int gVersion = 120;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
 
 SYSCTL_NODE(_debug, OID_AUTO, hphwp, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
             "Arrow Lake-H XCPM HWP unit scaling fix");
@@ -1552,7 +1819,7 @@ SYSCTL_PROC(_debug_hphwp, OID_AUTO, max_floor,
             nullptr, 0, sysctlMaxFloorHandler, "I",
             "1 = raise per-core HWP max below the core's highest to highest (drops XCPM per-core caps)");
 SYSCTL_INT(_debug_hphwp, OID_AUTO, version, CTLFLAG_RD | CTLFLAG_LOCKED, &gVersion, 0,
-           "119 = 1.1.9-hp (sleep quiesce; no runtime mp_rendezvous; PSys + MMIO RAPL + E2/cTDP/D-state readout, psys_pl, mmio_pl1/2, msr_pl1/2, d3_unused, edp, dc_pl4)");
+           "120 = 1.2.0-hp (pl3/pl4/bdprochot; 1.1.9 sleep quiesce; no runtime mp_rendezvous; PSys + MMIO RAPL + E2/cTDP/D-state readout, psys_pl, mmio_pl1/2, msr_pl1/2, d3_unused, edp, dc_pl4)");
 SYSCTL_PROC(_debug_hphwp, OID_AUTO, psys_pl,
             CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlPsysHandler, "I",
@@ -1589,6 +1856,23 @@ SYSCTL_PROC(_debug_hphwp, OID_AUTO, dc_pl4,
             nullptr, 0, sysctlDcPl4Handler, "I",
             "1.1.8: -1/0 = off (restores the firmware's battery PL4), N = 40..120 W PL4 target on battery, bounded by the battery current budget");
 
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, pl3,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlPl3Handler, "I",
+            "1.2.0: -1 = untouched, 0 = disable PL3, N = 40..200 W PL3 (MSR 0x615), refused if locked, read-back verified");
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, pl4,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlPl4Handler, "I",
+            "1.2.0: -1 = untouched, N = 40..127 W PL4 on AC (MSR 0x601 + MCHBAR 0x59B0); EBUSY on battery (use dc_pl4)");
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, bdprochot,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlBdHandler, "I",
+            "1.2.0: 1 = BD PROCHOT enabled (default), 0 = ignore external PROCHOT (auto re-enabled at bd_templimit)");
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, bd_templimit,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlBdLimitHandler, "I",
+            "1.2.0: package temperature (80..100 C, default 95) at which BD PROCHOT is re-enabled");
+
 static bool gSysctlRegistered = false;
 
 static void registerSysctlsOnce() {
@@ -1609,6 +1893,10 @@ static void registerSysctlsOnce() {
     sysctl_register_oid(&sysctl__debug_hphwp_d3_unused);
     sysctl_register_oid(&sysctl__debug_hphwp_edp);
     sysctl_register_oid(&sysctl__debug_hphwp_dc_pl4);
+    sysctl_register_oid(&sysctl__debug_hphwp_pl3);
+    sysctl_register_oid(&sysctl__debug_hphwp_pl4);
+    sysctl_register_oid(&sysctl__debug_hphwp_bdprochot);
+    sysctl_register_oid(&sysctl__debug_hphwp_bd_templimit);
     gSysctlRegistered = true;
 }
 
@@ -1734,6 +2022,7 @@ static void pluginStart() {
     SYSLOG("arlhwp", "1.1.7-hp boot power limits pl1=%d pl2=%d (-1 = untouched)", gBootPl1, gBootPl2);
     plStart();
     dcStart();
+    tsStart();   // 1.2.0-hp
     lilu.onPatcherLoadForce(onPatcherLoad);
 }
 

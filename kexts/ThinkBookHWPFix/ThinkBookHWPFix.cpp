@@ -63,6 +63,11 @@
 //  * 1.2.0-hp (core-monitor-perf 2026-12-16): opt-in root-only sysctls pl3 (MSR 0x615), pl4 (AC only, MSR 0x601 +
 //    MCHBAR 0x59B0, <= 127 W), bdprochot (MSR 0x1FC bit 0, lazy per core in the hook, 2 s temperature guard while off,
 //    -hphwpnobdp kill switch), bd_templimit; status line TS:. Nothing is written unless those sysctls are written.
+//  * 1.2.1-hp (ac-unplug 2026-12-17): ACPI AC device notifier (Notify(AC) from EC _Q06). (a) read-only AC/DC event
+//    recorder debug.hphwp.unplug (+ UNPLUG: status line, debug.hphwp.unplug_arm): 0x1B1/0x19C/0x64F/0x1FC/PL4/PL1/PL2/
+//    GT0 limit reasons every 50 ms for 3 s, PROCHOT log bits cleared per sample (hphwp_unplug=0 off, 1 no clearing).
+//    (b) DC limits react to the notify: dc_pl4 + PL1/PL2 re-apply burst over 3 s instead of the 15 s / 30 s ticks
+//    (DCFAST: status line; kill switch hphwp_dcfast=0). No new imports, no IPI.
 //  * boot-arg arlhwp_epp=<0..255> = initial EPP override (default -1 = keep XCPM/CPUFriend EPP).
 //
 
@@ -76,6 +81,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <IOKit/acpi/IOACPITypes.h>
 #include <libkern/libkern.h>
 #include <sys/sysctl.h>
 #include <kern/thread_call.h>
@@ -895,6 +901,7 @@ static volatile uint64_t gSqSleeps = 0, gSqWakes = 0, gSqCancelled = 0, gSqSkipp
 static IONotifier *gSqNotifier = nullptr;
 static volatile int gSqState = 0;           // 0 not tried, 1 registered, -1 no root domain yet, -2 register failed
 static void sqRegisterOnce();
+static void acRegisterOnce();   // 1.2.1-hp
 static void tsPlTick();   // 1.2.0-hp
 static void plArm(uint32_t sec) {
     if (__atomic_load_n(&gSysAsleep, __ATOMIC_ACQUIRE)) { __atomic_fetch_add(&gSqSkippedArm, 1ULL, __ATOMIC_RELAXED); return; }
@@ -910,17 +917,23 @@ static bool mmioFieldIs(int which, int val) {   // MMIO PL field already = val W
     const uint64_t half = (which == 1) ? (cur & 0xFFFFULL) : ((cur >> 32) & 0xFFFFULL);
     return half == ((((static_cast<uint64_t>(val) << unit) & 0x7FFFULL)) | 0x8000ULL);
 }
-static void plEnforce(thread_call_param_t, thread_call_param_t) {
-    __atomic_fetch_add(&gPlTicks, 1ULL, __ATOMIC_RELAXED);
-    sqRegisterOnce();   // 1.1.9: root domain exists by the first tick (20 s after start)
-    if (__atomic_load_n(&gSysAsleep, __ATOMIC_ACQUIRE)) return;   // fired while going to sleep: re-armed on wake
-    msrPlReapplyHere();
-    tsPlTick();   // 1.2.0-hp: PL3 / AC PL4 targets
+// MMIO PL1/PL2 targets: each field is written only if it differs, and only that field changes (raise-only when the
+// firmware lowered it; never a transient lower value). 1.2.1: also called by the AC/DC burst (dcFastTick).
+static void mmioPlReapplyNow() {
     const int m1 = __atomic_load_n(&gMmioPl1, __ATOMIC_RELAXED), m2 = __atomic_load_n(&gMmioPl2, __ATOMIC_RELAXED);
     if ((m1 > 0 || m2 > 0) && __atomic_load_n(&gMmioErr, __ATOMIC_RELAXED) != 2 && mmioEnsure()) {
         if (m2 > 0 && !mmioFieldIs(2, m2) && mmioPlWrite(2, m2) == 0) __atomic_fetch_add(&gMmioReapply, 1ULL, __ATOMIC_RELAXED);
         if (m1 > 0 && !mmioFieldIs(1, m1) && mmioPlWrite(1, m1) == 0) __atomic_fetch_add(&gMmioReapply, 1ULL, __ATOMIC_RELAXED);
     }
+}
+static void plEnforce(thread_call_param_t, thread_call_param_t) {
+    __atomic_fetch_add(&gPlTicks, 1ULL, __ATOMIC_RELAXED);
+    sqRegisterOnce();   // 1.1.9: root domain exists by the first tick (20 s after start)
+    acRegisterOnce();   // 1.2.1: ACPI AC device notifier (retried every tick until it exists)
+    if (__atomic_load_n(&gSysAsleep, __ATOMIC_ACQUIRE)) return;   // fired while going to sleep: re-armed on wake
+    msrPlReapplyHere();
+    tsPlTick();   // 1.2.0-hp: PL3 / AC PL4 targets
+    mmioPlReapplyNow();
     plArm(30);
 }
 static void plStart() {
@@ -1612,6 +1625,347 @@ static int tsStatusLine(char *buf, size_t len) {
         static_cast<unsigned long long>(lim));
 }
 
+// ===================================================================================================================
+// 1.2.1-hp (ac-unplug 2026-12-17): fast DC limits. Before, after an unplug the battery PL4 (dc_pl4) waited for the
+// next DC tick (15 s while on AC, 5 s only once applied) and a firmware-lowered MMIO PL1/PL2 for the next 30 s PL tick,
+// while the SMI 0xB3 had already set PL4 = 80 W. Now the ACPI AC notify (acNotify below) starts a burst: the same
+// dcTickLocked() plus the PL1/PL2 re-apply at +0, 100 ms steps to 1 s, 250 ms steps to 2 s, then 2.5 and 3 s. The SMI
+// runs at an unknown point right after the notify, and ExternalConnected turns 0 only at the next AppleSmartBattery
+// poll (~750 ms here), so the repeats catch both. All dc_pl4 guards are unchanged (battery + SoC + temperature +
+// voltage + current budget + 120 W ceiling + lock bit; nothing is written while ExternalConnected still says AC), and
+// every write is raise-only toward the target. After the burst the normal DC tick is re-armed (5 s if applied on
+// battery, else 15 s). Kill switch: boot-arg hphwp_dcfast=0 (1.2.0 timing).
+// ===================================================================================================================
+static volatile int gDcFast = 1;
+static thread_call_t gDcFastCall = nullptr;
+static volatile uint64_t gDcFastT0 = 0, gDcFastKicks = 0, gDcFastTicks = 0;
+static volatile int gDcFastN = 0, gDcFastExt0Ms = -1, gDcFastOkMs = -1;
+static const uint16_t kDcFastMs[] = { 0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000,
+                                      1250, 1500, 1750, 2000, 2500, 3000 };
+constexpr int kDcFastSteps = static_cast<int>(sizeof(kDcFastMs) / sizeof(kDcFastMs[0]));
+static void dcFastTick(thread_call_param_t, thread_call_param_t) {
+    if (__atomic_load_n(&gSysAsleep, __ATOMIC_ACQUIRE)) return;   // the wake path re-arms the normal ticks
+    __atomic_fetch_add(&gDcFastTicks, 1ULL, __ATOMIC_RELAXED);
+    const uint64_t t0 = __atomic_load_n(&gDcFastT0, __ATOMIC_ACQUIRE);
+    const uint64_t now = mach_absolute_time();
+    const int ms = static_cast<int>(now > t0 ? (now - t0) / 1000000ULL : 0ULL);
+    bool keep = false, fast = false;
+    if (gDcLock && gDcCall) {
+        IOLockLock(gDcLock);
+        if (__atomic_load_n(&gDcPl4Target, __ATOMIC_RELAXED) > 0 || gDcApplied) {
+            dcTickLocked();
+            if (gDcLastBatt.ext == 0 && gDcFastExt0Ms < 0) gDcFastExt0Ms = ms;
+            if (gDcApplied && gDcLastBatt.ext == 0 && gDcFastOkMs < 0) gDcFastOkMs = ms;
+        }
+        keep = __atomic_load_n(&gDcPl4Target, __ATOMIC_RELAXED) > 0 || gDcApplied;
+        fast = gDcApplied && gDcLastBatt.ext == 0;
+        IOLockUnlock(gDcLock);
+    }
+    msrPlReapplyHere();
+    mmioPlReapplyNow();
+    const int n = __atomic_add_fetch(&gDcFastN, 1, __ATOMIC_ACQ_REL);
+    if (n < kDcFastSteps) {
+        thread_call_enter_delayed(gDcFastCall, t0 + static_cast<uint64_t>(kDcFastMs[n]) * 1000000ULL);
+    } else if (keep) {
+        dcArm(fast ? 5 : 15);   // back to the normal DC tick
+    }
+}
+static void dcFastKick() {   // from acNotify: non-blocking
+    if (!__atomic_load_n(&gDcFast, __ATOMIC_RELAXED) || !gDcFastCall) return;
+    const uint64_t now = mach_absolute_time();
+    __atomic_store_n(&gDcFastT0, now, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDcFastN, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDcFastExt0Ms, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDcFastOkMs, -1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gDcFastKicks, 1ULL, __ATOMIC_RELAXED);
+    thread_call_enter_delayed(gDcFastCall, now);   // restarts a burst that is still running
+}
+static int dcFastLine(char *buf, size_t len) {
+    const int n = snprintf(buf, len, "DCFAST: on=%d kicks=%llu ticks=%llu last: ext0_at=%dms pl4_ok_at=%dms (ms after the AC notify, -1 = not seen)\n",
+        __atomic_load_n(&gDcFast, __ATOMIC_RELAXED),
+        static_cast<unsigned long long>(__atomic_load_n(&gDcFastKicks, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gDcFastTicks, __ATOMIC_RELAXED)),
+        __atomic_load_n(&gDcFastExt0Ms, __ATOMIC_RELAXED), __atomic_load_n(&gDcFastOkMs, __ATOMIC_RELAXED));
+    if (n < 0) return 0;
+    return (n >= static_cast<int>(len)) ? static_cast<int>(len) - 1 : n;
+}
+
+// ===================================================================================================================
+// 1.2.1-hp (ac-unplug 2026-12-17): AC/DC event recorder, read-only text in debug.hphwp.unplug.
+// Hook: general interest on the ACPI AC device (IOACPIPlatformDevice "ACPI0003" = \_SB.AC), the notification
+// SMCBatteryManager itself uses. EC _Q06 runs Notify(AC, 0x80) and then UDTS -> TM06 -> PT04 -> SW-SMI 0xB3 (battery
+// PL4 80 W), so this is the earliest OS-visible point of a plug or unplug. AppleSmartBattery ExternalConnected
+// follows only after its next poll (~750 ms later on 12-17). The handler only stamps the time and schedules a
+// thread_call. Direction (AC->DC or DC->AC) comes from ExternalConnected at the start and the end of the window.
+// Recorder: one sample at the notify, then every 50 ms for 3 s (61 samples): 0x1B1, 0x19C, 0x64F, 0x1FC, 0x601
+// (PL4), MCHBAR 0x59A0 (PL1/PL2) / 0x59B0 (PL4), GT0_PERF_LIMIT_REASONS. Calling-CPU reads only; no IPI, no
+// rendezvous. 0x19C and 0x1FC are those of the CPU the sample ran on (cpu column).
+// hphwp_unplug=2 (default): the PROCHOT# log bit (bit 3, R/WC0 in the Intel SDM) of 0x1B1 and of the sampling CPU's
+// 0x19C is cleared after every sample that shows it, so a sample's log bit means "PROCHOT# was asserted since the
+// previous sample". The write is the one Linux therm_throt.c clear_therm_status_log() does: current value & log-bit
+// mask, minus bit 3 (writes 1 only to log bits that are already 1, i.e. no change to them). The first faulting
+// access (#GP caught by rdmsr/wrmsr_carefully) stops all clearing for the boot. The log bits are also cleared when the notifier is registered, at the end of
+// each window and by `sudo sysctl debug.hphwp.unplug_arm=1`, so the first sample tells whether PROCHOT# was asserted
+// between that arm and the notify (that is, before the OS saw the event). 0x64F and the GT register are never written.
+// hphwp_unplug=1: record without any MSR write. hphwp_unplug=0: no notifier, nothing read or written.
+// ===================================================================================================================
+struct UpSample {
+    uint32_t tUs;          // since the notify
+    uint32_t th, cth, lim; // low 32 bits of 0x1B1, 0x19C, 0x64F
+    uint32_t gt;           // GT0_PERF_LIMIT_REASONS (0xFFFFFFFF = not read)
+    uint32_t m59a0lo, m59a0hi;   // MCHBAR 0x59A0 halves (PL1 / PL2), 0xFFFFFFFF = not mapped
+    uint16_t pl4, m59b0;   // raw PL4 fields of 0x601 and MCHBAR 0x59B0 (0xFFFF = not mapped)
+    uint8_t cpu, bd, clr;  // CPU, 0x1FC bit 0, log bits cleared after this sample (1 = 1B1, 2 = 19C)
+};
+constexpr int kUpMax = 61;
+constexpr uint64_t kUpStepNs = 50000000ULL;   // 50 ms
+static UpSample gUp[kUpMax];
+static volatile int gUpN = 0;
+static volatile int gUpMode = 2;              // hphwp_unplug: 0 off, 1 record, 2 record + clear PROCHOT log bits
+static volatile int gUpActive = 0, gUpFresh = 0;
+static volatile uint64_t gUpT0 = 0, gUpLastT0 = 0, gUpArmT = 0, gUpArmAgeMs = 0;
+static volatile uint64_t gUpEvents = 0, gUpIgnored = 0, gUpClears = 0, gUpClearErr = 0, gUpWindows = 0;
+static volatile int gUpExtStart = -1, gUpExtEnd = -1;
+static IOLock *gUpLock = nullptr;
+static thread_call_t gUpCall = nullptr;
+static IONotifier *gAcNotifier = nullptr;
+static volatile int gAcState = 0;             // 0 not tried, 1 registered, -1 AC device not found yet, -2 failed, -3 off
+static volatile int gAcTries = 0;
+
+static int battExt() {   // ExternalConnected from the cached AppleSmartBattery (-1 unknown)
+    if (!gDcLock) return -1;
+    BattInfo b;
+    IOLockLock(gDcLock);
+    readBattery(b);
+    IOLockUnlock(gDcLock);
+    return b.ext;
+}
+// Clear the PROCHOT# log bit (3) of 0x1B1 (package) and of this CPU's 0x19C, as Linux clear_therm_status_log().
+// Returns the mask of registers cleared (1 = 1B1, 2 = 19C). Thread/sysctl context only.
+static uint8_t upClearLogsHere(uint32_t th, uint32_t cth) {
+    if (__atomic_load_n(&gUpMode, __ATOMIC_RELAXED) != 2 || __atomic_load_n(&gUpClearErr, __ATOMIC_RELAXED)) return 0;
+    uint8_t done = 0;
+    static const struct { uint32_t msr, mask; uint8_t bit; } regs[2] = {
+        { 0x1B1, 0x0AAAu, 1 },    // THERM_STATUS_CLEAR_PKG_MASK
+        { 0x19C, 0xAAAAu, 2 },    // THERM_STATUS_CLEAR_CORE_MASK
+    };
+    for (int i = 0; i < 2; i++) {
+        if (!(((i == 0) ? th : cth) & 0x8u)) continue;
+        uint32_t lo = 0, hi = 0;
+        // Only a faulting access counts as an error: a log bit set again at once by a PROCHOT# that is still asserted
+        // is expected (and shows up in the next sample).
+        if (rdmsr_carefully(regs[i].msr, &lo, &hi) != 0 ||
+            wrmsr_carefully(regs[i].msr, (lo & regs[i].mask) & ~0x8u, 0) != 0) {
+            __atomic_fetch_add(&gUpClearErr, 1ULL, __ATOMIC_RELAXED);
+            SYSLOG("arlhwp", "1.2.1-hp PROCHOT log clear of MSR 0x%x failed (0x%x), log clearing off", regs[i].msr, lo);
+            break;
+        }
+        done |= regs[i].bit;
+        __atomic_fetch_add(&gUpClears, 1ULL, __ATOMIC_RELAXED);
+    }
+    return done;
+}
+static void upArmHere() {   // clear both log bits now and remember when (mode 2 only: else "armed" means nothing)
+    if (__atomic_load_n(&gUpMode, __ATOMIC_RELAXED) != 2) return;
+    (void)upClearLogsHere(static_cast<uint32_t>(readMsrHere(0x1B1)), static_cast<uint32_t>(readMsrHere(0x19C)));
+    if (!__atomic_load_n(&gUpClearErr, __ATOMIC_RELAXED)) __atomic_store_n(&gUpArmT, mach_absolute_time(), __ATOMIC_RELEASE);
+}
+static void upSampleOnce(UpSample &s, uint64_t now, uint64_t t0) {
+    s.tUs = static_cast<uint32_t>((now > t0 ? now - t0 : 0) / 1000ULL);
+    const int cpu = cpu_number();
+    s.cpu = static_cast<uint8_t>(cpu < 0 ? 0xFF : cpu);
+    s.th = static_cast<uint32_t>(readMsrHere(0x1B1));
+    s.cth = static_cast<uint32_t>(readMsrHere(0x19C));
+    s.lim = static_cast<uint32_t>(readMsrHere(0x64F));
+    s.bd = static_cast<uint8_t>(readMsrHere(0x1FC) & 1u);
+    s.pl4 = static_cast<uint16_t>(readMsrHere(0x601) & 0x1FFFu);
+    s.m59a0lo = s.m59a0hi = 0xFFFFFFFFu; s.m59b0 = 0xFFFF; s.gt = 0xFFFFFFFFu;
+    if (__atomic_load_n(&gMmioState, __ATOMIC_ACQUIRE) == 1 || mmioEnsure()) {
+        IOLockLock(gMmioLock);
+        const uint64_t a0 = mmioRead64(kMmioRaplLimit), b0 = mmioRead64(kMmioRaplPl4);
+        IOLockUnlock(gMmioLock);
+        s.m59a0lo = static_cast<uint32_t>(a0); s.m59a0hi = static_cast<uint32_t>(a0 >> 32);
+        s.m59b0 = static_cast<uint16_t>(b0 & 0x1FFFu);
+    }
+    if (gEdpLock) {
+        IOLockLock(gEdpLock);
+        if (gtEnsureLocked()) s.gt = *reinterpret_cast<volatile uint32_t *>(gGtMap->getVirtualAddress() + 0x1A8);
+        IOLockUnlock(gEdpLock);
+    }
+    s.clr = upClearLogsHere(s.th, s.cth);
+}
+static void upTick(thread_call_param_t, thread_call_param_t) {
+    if (__atomic_load_n(&gSysAsleep, __ATOMIC_ACQUIRE)) { __atomic_store_n(&gUpActive, 0, __ATOMIC_RELEASE); return; }
+    const uint64_t t0 = __atomic_load_n(&gUpT0, __ATOMIC_ACQUIRE);
+    if (__atomic_exchange_n(&gUpFresh, 0, __ATOMIC_ACQ_REL)) {
+        const uint64_t arm = __atomic_load_n(&gUpArmT, __ATOMIC_ACQUIRE);
+        IOLockLock(gUpLock);
+        gUpN = 0;
+        gUpLastT0 = t0;
+        gUpArmAgeMs = (arm && t0 > arm) ? (t0 - arm) / 1000000ULL : 0;
+        gUpExtEnd = -1;
+        IOLockUnlock(gUpLock);
+    }
+    UpSample s;
+    upSampleOnce(s, mach_absolute_time(), t0);   // sample 0 first: ExternalConnected lookup would delay it
+    IOLockLock(gUpLock);
+    int n = gUpN;
+    if (n < kUpMax) { gUp[n] = s; gUpN = ++n; }
+    IOLockUnlock(gUpLock);
+    if (n == 1) { const int e = battExt(); IOLockLock(gUpLock); gUpExtStart = e; IOLockUnlock(gUpLock); }
+    if (n < kUpMax) {
+        thread_call_enter_delayed(gUpCall, t0 + static_cast<uint64_t>(n) * kUpStepNs);
+        return;
+    }
+    const int e = battExt();
+    IOLockLock(gUpLock); gUpExtEnd = e; IOLockUnlock(gUpLock);
+    upArmHere();   // clean log bits for the next event
+    __atomic_fetch_add(&gUpWindows, 1ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&gUpActive, 0, __ATOMIC_RELEASE);
+}
+// ACPI AC device notification (Notify(AC, 0x80) from EC _Q06). Non-blocking: stamp + schedule only.
+static IOReturn acNotify(void *, void *, UInt32 type, IOService *, void *, vm_size_t) {
+    if (type != kIOACPIMessageDeviceNotification) return kIOReturnSuccess;
+    __atomic_fetch_add(&gUpEvents, 1ULL, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&gSysAsleep, __ATOMIC_ACQUIRE)) return kIOReturnSuccess;
+    const uint64_t now = mach_absolute_time();
+    if (gUpCall && __atomic_load_n(&gUpMode, __ATOMIC_RELAXED) > 0) {
+        if (!__atomic_exchange_n(&gUpActive, 1, __ATOMIC_ACQ_REL)) {
+            __atomic_store_n(&gUpT0, now, __ATOMIC_RELEASE);
+            __atomic_store_n(&gUpFresh, 1, __ATOMIC_RELEASE);
+            thread_call_enter_delayed(gUpCall, now);
+        } else {
+            __atomic_fetch_add(&gUpIgnored, 1ULL, __ATOMIC_RELAXED);   // window already running (replug bounce)
+        }
+    }
+    dcFastKick();
+    return kIOReturnSuccess;
+}
+static void acRegisterOnce() {
+    const int st = __atomic_load_n(&gAcState, __ATOMIC_ACQUIRE);
+    if (st != 0 && st != -1) return;
+    if (__atomic_load_n(&gUpMode, __ATOMIC_RELAXED) == 0 && !(__atomic_load_n(&gDcFast, __ATOMIC_RELAXED) && gDcFastCall)) {
+        __atomic_store_n(&gAcState, -3, __ATOMIC_RELEASE); return;
+    }
+    if (++gAcTries > 20) { __atomic_store_n(&gAcState, -2, __ATOMIC_RELEASE); return; }   // ~10 min of 30 s ticks
+    IOService *ac = nullptr;
+    OSDictionary *m = IOService::nameMatching("ACPI0003");
+    OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+    if (m) m->release();
+    if (it) {
+        if (IOService *s = OSDynamicCast(IOService, it->getNextObject())) { s->retain(); ac = s; }
+        it->release();
+    }
+    if (!ac) { __atomic_store_n(&gAcState, -1, __ATOMIC_RELEASE); return; }
+    gAcNotifier = ac->registerInterest(gIOGeneralInterest, acNotify, nullptr, nullptr);
+    ac->release();   // the notifier holds its own reference
+    __atomic_store_n(&gAcState, gAcNotifier ? 1 : -2, __ATOMIC_RELEASE);
+    if (gAcNotifier) upArmHere();
+    SYSLOG("arlhwp", "1.2.1-hp ACPI AC notifier %s (unplug recorder mode %d, dcfast %d)", gAcNotifier ? "registered" : "FAILED",
+           gUpMode, gDcFast);
+}
+static void upSleep() {
+    if (gUpCall && thread_call_cancel(gUpCall)) __atomic_store_n(&gUpActive, 0, __ATOMIC_RELEASE);
+    if (gDcFastCall) thread_call_cancel(gDcFastCall);
+}
+static void upStart() {
+    int v = -1;
+    if (PE_parse_boot_argn("hphwp_unplug", &v, sizeof(v)) && v >= 0 && v <= 2) gUpMode = v;
+    if (gUpMode == 0) return;
+    gUpLock = IOLockAlloc();
+    if (gUpLock) gUpCall = thread_call_allocate(upTick, nullptr);
+    if (!gUpCall) gUpMode = 0;
+}
+static int sysctlUnplugArmHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+    (void)arg1; (void)arg2;
+    const uint64_t arm = __atomic_load_n(&gUpArmT, __ATOMIC_ACQUIRE), now = mach_absolute_time();
+    int val = (arm && now > arm) ? static_cast<int>(((now - arm) / 1000000ULL) > 0x7FFFFFFFULL ? 0x7FFFFFFF : (now - arm) / 1000000ULL) : -1;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 1) return EINVAL;
+    if (__atomic_load_n(&gUpMode, __ATOMIC_RELAXED) != 2) return EPERM;
+    if (__atomic_load_n(&gUpClearErr, __ATOMIC_RELAXED)) return EIO;
+    upArmHere();
+    return 0;
+}
+static void upFlags(char *f, uint32_t th, uint32_t cth, uint32_t lim) {   // f: 8 chars + NUL
+    f[0] = (th & 4) ? 'P' : '-';  f[1] = (th & 8) ? 'L' : '-';    // 1B1 PROCHOT# live / log
+    f[2] = (cth & 4) ? 'p' : '-'; f[3] = (cth & 8) ? 'l' : '-';   // 19C PROCHOT# live / log (sampling CPU)
+    f[4] = (lim & 1) ? 'H' : '-';                                  // 64F prochot now
+    f[5] = (lim & 0x100) ? 'E' : '-';                              // 64F other/EDP (PL4/PSys/Icc) now
+    f[6] = ((th | cth) & 1) ? 'T' : '-';                           // thermal (TjMax) now
+    f[7] = 0;
+}
+static int unplugSummaryLine(char *buf, size_t len) {   // one line for debug.hphwp.status
+    const uint64_t t0 = __atomic_load_n(&gUpLastT0, __ATOMIC_ACQUIRE), now = mach_absolute_time();
+    int n = snprintf(buf, len,
+        "UNPLUG: mode=%d notifier=%d events=%llu windows=%llu ignored=%llu last_age=%llus ext=%d->%d clears=%llu clear_err=%llu "
+        "(details: sysctl debug.hphwp.unplug)\n",
+        gUpMode, __atomic_load_n(&gAcState, __ATOMIC_RELAXED),
+        static_cast<unsigned long long>(__atomic_load_n(&gUpEvents, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gUpWindows, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gUpIgnored, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>((t0 && now > t0) ? (now - t0) / 1000000000ULL : 0ULL),
+        gUpExtStart, gUpExtEnd,
+        static_cast<unsigned long long>(__atomic_load_n(&gUpClears, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gUpClearErr, __ATOMIC_RELAXED)));
+    if (n < 0) return 0;
+    return (n >= static_cast<int>(len)) ? static_cast<int>(len) - 1 : n;
+}
+// debug.hphwp.unplug (read-only, anyone): the last window, one line per sample in which anything changed.
+static int sysctlUnplugHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+    (void)arg1; (void)arg2;
+    if (req->newptr) return EPERM;
+    const size_t kLen = 8192;
+    char *buf = static_cast<char *>(IOMalloc(kLen));
+    if (!buf) return ENOMEM;
+    buf[0] = 0;
+    int off = unplugSummaryLine(buf, kLen);
+    off += dcFastLine(buf + off, kLen - static_cast<size_t>(off));
+    const uint32_t u = static_cast<uint32_t>(readMsrHere(kMsrPkgPowerUnit) & 0xFu);
+    auto w = [u](uint32_t raw) -> unsigned { return u < 16 ? static_cast<unsigned>((raw & 0x7FFFu) >> u) : 0u; };
+    if (gUpLock) {
+        IOLockLock(gUpLock);
+        const int n = gUpN;
+        ap(buf, kLen, &off, "window: samples=%d/%d step=50ms armed %llums before the notify active=%d\n"
+           "flags: P/L = 1B1 PROCHOT# now/log, p/l = 19C (that cpu) now/log, H = 64F prochot, E = 64F EDP(PL4/PSys/Icc), "
+           "T = thermal; log bits are cleared after each sample (clr=1 1B1, 2 19C), so L/l = since the previous sample\n",
+           n, kUpMax, static_cast<unsigned long long>(gUpArmAgeMs), __atomic_load_n(&gUpActive, __ATOMIC_RELAXED));
+        int pFirst = -1, pLast = -1, logN = 0, edpN = 0;
+        uint32_t gtOr = 0, limOr = 0;
+        char f[8], t[160];
+        for (int i = 0; i < n; i++) {
+            const UpSample &s = gUp[i];
+            const bool live = (s.th & 4) || (s.cth & 4) || (s.lim & 1);
+            if (live) { if (pFirst < 0) pFirst = static_cast<int>(s.tUs / 1000); pLast = static_cast<int>(s.tUs / 1000); }
+            if ((s.th & 8) || (s.cth & 8)) logN++;
+            if (s.lim & 0x100) edpN++;
+            if (s.gt != 0xFFFFFFFFu) gtOr |= s.gt;
+            limOr |= s.lim;
+            const UpSample *p = i ? &gUp[i - 1] : nullptr;
+            const bool chg = !p || i == n - 1 || s.clr || ((s.th ^ p->th) & 0xFFFu) || ((s.cth ^ p->cth) & 0xFFFu) ||
+                             ((s.lim ^ p->lim) & 0xFFFFu) || s.gt != p->gt || s.pl4 != p->pl4 || s.m59b0 != p->m59b0 ||
+                             ((s.m59a0lo ^ p->m59a0lo) & 0xFFFFu) || ((s.m59a0hi ^ p->m59a0hi) & 0xFFFFu) || s.bd != p->bd;
+            if (!chg) continue;
+            upFlags(f, s.th, s.cth, s.lim);
+            ap(buf, kLen, &off, "+%5ums cpu%02u %s 1B1=%08x 19C=%08x 64F=%08x bd=%u PL4=%uW/%uW PL1=%uW PL2=%uW clr=%u",
+               s.tUs / 1000, s.cpu, f, s.th, s.cth, s.lim, s.bd, w(s.pl4),
+               s.m59b0 == 0xFFFF ? 0u : w(s.m59b0),
+               s.m59a0lo == 0xFFFFFFFFu ? 0u : w(s.m59a0lo), s.m59a0hi == 0xFFFFFFFFu ? 0u : w(s.m59a0hi), s.clr);
+            if (s.gt != 0xFFFFFFFFu) { gtReasonsText(t, sizeof(t), s.gt); ap(buf, kLen, &off, " GT0=%s", t); }
+            ap(buf, kLen, &off, "\n");
+        }
+        ap(buf, kLen, &off, "summary: prochot_now first=%dms last=%dms log_samples=%d edp_now_samples=%d 64F_or=0x%08x",
+           pFirst, pLast, logN, edpN, limOr);
+        if (gtOr) { gtReasonsText(t, sizeof(t), gtOr); ap(buf, kLen, &off, " GT0_or=%s", t); }
+        ap(buf, kLen, &off, "\n");
+        IOLockUnlock(gUpLock);
+    }
+    int err = sysctl_handle_string(oidp, buf, kLen, req);
+    IOFree(buf, kLen);
+    return err;
+}
+
 // 1.1.9: system sleep/wake notifier (root domain general interest; same channel registerSleepWakeInterest uses).
 // Handler only flips a flag and cancels/arms thread_calls (non-blocking). Leaving notify->returnValue at 0 acks at once.
 static IOReturn sqHandler(void *, void *, UInt32 type, IOService *, void *, vm_size_t) {
@@ -1622,6 +1976,7 @@ static IOReturn sqHandler(void *, void *, UInt32 type, IOService *, void *, vm_s
         if (gPlCall && thread_call_cancel(gPlCall)) __atomic_fetch_add(&gSqCancelled, 1ULL, __ATOMIC_RELAXED);
         if (gDcCall && thread_call_cancel(gDcCall)) __atomic_fetch_add(&gSqCancelled, 1ULL, __ATOMIC_RELAXED);
         tsSleep();
+        upSleep();   // 1.2.1-hp
         break;
     case kIOMessageSystemWillPowerOn:
     case kIOMessageSystemHasPoweredOn:
@@ -1657,6 +2012,9 @@ static void dcStart() {
     v = -1;
     if (PE_parse_boot_argn("hphwp_dc_minsoc", &v, sizeof(v)) && v >= 5 && v <= 100) gDcMinSoc = v;
     gDcCall = thread_call_allocate(dcEnforce, nullptr);
+    v = -1;
+    if (PE_parse_boot_argn("hphwp_dcfast", &v, sizeof(v)) && v == 0) gDcFast = 0;   // 1.2.1-hp kill switch
+    if (gDcFast) gDcFastCall = thread_call_allocate(dcFastTick, nullptr);
     SYSLOG("arlhwp", "1.1.8-hp dc_pl4=%d imax=%dmA min_soc=%d (-1 = off, nothing written)", gDcPl4Target, gDcImaxMa, gDcMinSoc);
     if (gDcCall && gDcPl4Target > 0) dcArm(25);
 }
@@ -1687,7 +2045,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     uint32_t plLock = static_cast<uint32_t>((pl610 >> 63) & 1u);
 
     int off = snprintf(buf, 8192,
-        "v1.2.0-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
+        "v1.2.1-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu\n"
         "HWP_PKG=0x%08llx(min=%u,max=%u,des=%u,epp=0x%02x) MSR_610=0x%016llx(PL1=%uW,PL2=%uW,lock=%u)\n"
         "POWER_CTL(1FC)=0x%llx PKG_THERM(1B1)=0x%llx LIMIT_REASONS(64F)=0x%llx\n",
         __atomic_load_n(&gHooked, __ATOMIC_RELAXED),
@@ -1760,6 +2118,8 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     }
     if (off < 7000) off += extraStatusLine(buf + off, static_cast<size_t>(8192 - off));
     if (off < 7000) off += tsStatusLine(buf + off, static_cast<size_t>(8192 - off));   // 1.2.0-hp
+    if (off < 7000) off += unplugSummaryLine(buf + off, static_cast<size_t>(8192 - off));   // 1.2.1-hp
+    if (off < 7000) off += dcFastLine(buf + off, static_cast<size_t>(8192 - off));          // 1.2.1-hp
     const uint32_t gen = __atomic_load_n(&gGen, __ATOMIC_RELAXED);
     for (int i = 0; i < kMaxCpus && off < 7700; i++) {
         const CoreHwpCap &c = gCaps[i];
@@ -1790,7 +2150,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     return err;
 }
 
-static int gVersion = 120;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
+static int gVersion = 121;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
 
 SYSCTL_NODE(_debug, OID_AUTO, hphwp, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
             "Arrow Lake-H XCPM HWP unit scaling fix");
@@ -1819,7 +2179,7 @@ SYSCTL_PROC(_debug_hphwp, OID_AUTO, max_floor,
             nullptr, 0, sysctlMaxFloorHandler, "I",
             "1 = raise per-core HWP max below the core's highest to highest (drops XCPM per-core caps)");
 SYSCTL_INT(_debug_hphwp, OID_AUTO, version, CTLFLAG_RD | CTLFLAG_LOCKED, &gVersion, 0,
-           "120 = 1.2.0-hp (pl3/pl4/bdprochot; 1.1.9 sleep quiesce; no runtime mp_rendezvous; PSys + MMIO RAPL + E2/cTDP/D-state readout, psys_pl, mmio_pl1/2, msr_pl1/2, d3_unused, edp, dc_pl4)");
+           "121 = 1.2.1-hp (unplug recorder, dcfast; 1.2.0 pl3/pl4/bdprochot; 1.1.9 sleep quiesce; no runtime mp_rendezvous; PSys + MMIO RAPL + E2/cTDP/D-state readout, psys_pl, mmio_pl1/2, msr_pl1/2, d3_unused, edp, dc_pl4)");
 SYSCTL_PROC(_debug_hphwp, OID_AUTO, psys_pl,
             CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlPsysHandler, "I",
@@ -1873,6 +2233,15 @@ SYSCTL_PROC(_debug_hphwp, OID_AUTO, bd_templimit,
             nullptr, 0, sysctlBdLimitHandler, "I",
             "1.2.0: package temperature (80..100 C, default 95) at which BD PROCHOT is re-enabled");
 
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, unplug,
+            CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlUnplugHandler, "A",
+            "1.2.1: read-only AC/DC event record (ACPI AC notify): 0x1B1/0x19C/0x64F/0x1FC/PL4/PL1/PL2/GT0 reasons every 50 ms for 3 s");
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, unplug_arm,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlUnplugArmHandler, "I",
+            "1.2.1: read = ms since the PROCHOT log bits were last cleared (-1 never); write 1 = clear 0x1B1/0x19C PROCHOT log now");
+
 static bool gSysctlRegistered = false;
 
 static void registerSysctlsOnce() {
@@ -1897,6 +2266,8 @@ static void registerSysctlsOnce() {
     sysctl_register_oid(&sysctl__debug_hphwp_pl4);
     sysctl_register_oid(&sysctl__debug_hphwp_bdprochot);
     sysctl_register_oid(&sysctl__debug_hphwp_bd_templimit);
+    sysctl_register_oid(&sysctl__debug_hphwp_unplug);
+    sysctl_register_oid(&sysctl__debug_hphwp_unplug_arm);
     gSysctlRegistered = true;
 }
 
@@ -2023,6 +2394,7 @@ static void pluginStart() {
     plStart();
     dcStart();
     tsStart();   // 1.2.0-hp
+    upStart();   // 1.2.1-hp
     lilu.onPatcherLoadForce(onPatcherLoad);
 }
 

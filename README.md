@@ -1,4 +1,4 @@
-> **Fork note:** branch `hp-probook-4-g1i` only changes `kexts/ThinkBookHWPFix` (1.2.3-hp, HP ProBook 4 G1i). See [HP-PROBOOK.md](HP-PROBOOK.md).
+> **Fork note:** branch `hp-probook-4-g1i` only changes `kexts/ThinkBookHWPFix` (1.2.4-hp, HP ProBook 4 G1i). See [HP-PROBOOK.md](HP-PROBOOK.md).
 
 <h1 align="center">ThinkBook 14 G7+ IAH</h1>
 

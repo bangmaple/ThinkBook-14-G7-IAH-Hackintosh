@@ -1,4 +1,4 @@
-# ThinkBookHWPFix 1.2.3-hp: HP ProBook 4 G1i branch
+# ThinkBookHWPFix 1.2.4-hp: HP ProBook 4 G1i branch
 
 Branch `hp-probook-4-g1i` of a fork of [Fromnowon/ThinkBook-14-G7-IAH-Hackintosh](https://github.com/Fromnowon/ThinkBook-14-G7-IAH-Hackintosh).
 Only `kexts/ThinkBookHWPFix/` is changed. The rest of this repository is the upstream ThinkBook 14 G7+ IAH EFI and is
@@ -25,6 +25,7 @@ The full per-version notes are at the top of `kexts/ThinkBookHWPFix/ThinkBookHWP
 | 1.2.1-hp | ACPI AC notifier, unplug event recorder, opt-in dcfast | Diagnose the stall on AC unplug. |
 | 1.2.2-hp | `hphwp_pebias=1`: EPP floors per core type and EPB per power source, lazy per core | Battery life (ideas from IntelSpeedShiftEPP, without its 15 s `mp_rendezvous` timer). |
 | 1.2.3-hp | pebias yields to XCPM on busy cores; runtime knob `debug.hphwp.pebias` (0 off, 1 yielding, 2 legacy) | 1.2.2 overrode XCPM's EPP on cores XCPM was driving (including the real-time coreaudiod DSP thread), which starved audio on battery. |
+| 1.2.4-hp (**untested**) | Opt-in `debug.hphwp.epp_valid` (default 0 = 1.2.3 behaviour): sets EPP_Valid (0x774 bit 60) so `epp_override` takes effect; turbo-ratio MSRs in `debug.hphwp.edp` (read only) | XCPM leaves Package_Control (bit 42) set, so the per-core EPP was ignored and the core followed the package request. |
 
 ## Boot-args used on the HP
 
@@ -44,3 +45,4 @@ embeds `__DATE__`), the result is byte-identical to the installed binary:
 | Build | sha256 (Contents/MacOS/ThinkBookHWPFix) |
 |---|---|
 | 1.2.3-hp (installed) | `d0c0f32b6ea53a46de74d778a25592faab40cb7699d8e18e65c771354a98d462` |
+| 1.2.4-hp (built, never loaded, no gain measured) | `4d9054ec523206233d32525210b63f1a7a2a8a5fb6cb8b1a6cbd6126429a0e97` |

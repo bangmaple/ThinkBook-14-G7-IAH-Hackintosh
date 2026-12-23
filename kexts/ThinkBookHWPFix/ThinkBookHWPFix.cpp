@@ -104,6 +104,9 @@ constexpr uint32_t kMsrPkgPowerUnit     = 0x606;
 constexpr uint32_t kMsrHwpCapabilities  = 0x771;
 constexpr uint32_t kMsrHwpRequestPkg    = 0x772;
 constexpr uint32_t kMsrHwpRequest       = 0x774;
+constexpr uint64_t kHwpPkgControl       = 1ULL << 42;   // IA32_HWP_REQUEST Package_Control
+constexpr uint64_t kHwpEppValid         = 1ULL << 60;   // IA32_HWP_REQUEST EPP_Valid (needs CPUID.6:EAX[17])
+constexpr uint64_t kHwpDesiredValid     = 1ULL << 61;   // IA32_HWP_REQUEST Desired_Valid
 constexpr int      kMaxCpus             = 64;
 
 struct CoreHwpCap {
@@ -141,6 +144,7 @@ static int gPeBias = 0, gPeEppEDc = 208, gPeEppPLow = 200, gPeEppELow = 224, gPe
 static int gPeEpbAc = 0, gPeEpbDc = 10, gPeEpbLow = 12;
 static volatile int gPeFloorP = -1, gPeFloorE = -1, gPeEpb = -1, gPeState = 0;   // state 0 off/AC, 1 battery, 2 low
 static bool gEpbOk = false;
+// 1.2.4-hp (2026-12-23): debug.hphwp.epp_valid opt-in + turbo-ratio MSRs in debug.hphwp.edp (read only) + v= in status.
 // 1.2.3-hp: gPeBias 0 off, 1 on (floor yields to XCPM performance requests, default), 2 legacy 1.2.2 (always floor).
 // Root cause fixed: the 1.2.2 floor ran after orig() and rewrote the EPP XCPM had just picked for a core it was
 // driving hard (XCPM desired above the core's efficient ratio: foreground and pcps real-time override, e.g. the
@@ -148,6 +152,7 @@ static bool gEpbOk = false;
 // battery that held E/LP-E cores at EPP 208 under real-time audio -> late IO cycles (coreaudiod 0xE00002EE).
 static volatile uint64_t gPeYields = 0, gPeFloors = 0;
 static int gEppOverride = -1;  // debug.hphwp.epp_override (-1=保留 XCPM/CPUFriend 分档 EPP, 0..255=在线标定覆写 EPP)
+static volatile int gEppValid = 0;   // 1.2.4 opt-in: debug.hphwp.epp_valid
 static volatile uint32_t gGen = 1;   // 1.1.2-hp: bumped by every sysctl write; cores catch up lazily in the hook
 static volatile uint64_t gLazyApplied = 0;
 static volatile uint64_t gEnforceFixes = 0;
@@ -509,7 +514,7 @@ static void hookedXcpmSetPstate(uint32_t multiplier) {
             if (des > gCaps[cpu].efficient) { pol = -1; __atomic_fetch_add(&gPeYields, 1ULL, __ATOMIC_RELAXED); }
             else __atomic_fetch_add(&gPeFloors, 1ULL, __ATOMIC_RELAXED);
         }
-        if (epp >= 0 || floorOn || pol >= 0) {
+        if (epp >= 0 || floorOn || pol >= 0 || stale) {
             const uint64_t cur = rdmsr64_inline(kMsrHwpRequest);
             uint64_t want = cur;
             if (epp >= 0 && epp <= 255) {
@@ -521,6 +526,16 @@ static void hookedXcpmSetPstate(uint32_t multiplier) {
             const uint32_t hi = gCaps[cpu].highest;
             if (floorOn && hi > 0 && ((want >> 8) & 0xFFu) < hi) {
                 want = (want & ~0xFF00ULL) | (static_cast<uint64_t>(hi) << 8);
+            }
+            // 1.2.4: XCPM (pcps_mode 2) leaves Package_Control (bit 42) set, so the EPP byte above is ignored and the core
+            // follows IA32_HWP_REQUEST_PKG. EPP_Valid (bit 60) makes this core use its own EPP; min/max/desired still come
+            // from the package request. Cores under a pebias floor are left as in 1.2.3.
+            // XCPM sets EPP_Valid only together with Desired_Valid (0x3000040000000000), so EPP_Valid alone is ours: it is
+            // removed when the knob is off, because XCPM does not rewrite 0x774 on every call.
+            if (epp >= 0 && pol < 0 && (want & kHwpPkgControl) && __atomic_load_n(&gEppValid, __ATOMIC_RELAXED)) {
+                want |= kHwpEppValid;
+            } else if ((want & (kHwpPkgControl | kHwpEppValid | kHwpDesiredValid)) == (kHwpPkgControl | kHwpEppValid)) {
+                want &= ~kHwpEppValid;
             }
             if (want != cur) {
                 wrmsr64_inline(kMsrHwpRequest, want);
@@ -613,6 +628,23 @@ static int sysctlPeBiasHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
         if (val < 0 || val > 2) return EINVAL;
         __atomic_store_n(&gPeBias, val, __ATOMIC_RELEASE);
         peBiasUpdate();
+        bumpGen();
+    }
+    (void)arg1; (void)arg2;
+    return err;
+}
+
+// 1.2.4-hp: debug.hphwp.epp_valid (default 0 = exactly 1.2.3). 1 = the EPP override is honoured by the hardware.
+// Refused when the CPU does not report flexible HWP. 1 -> 0: the hook clears bit 60 on each core's next call.
+static int sysctlEppValidHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gEppValid, __ATOMIC_RELAXED);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        uint32_t a, b, c, d;
+        cpuid_leaf(6, 0, a, b, c, d);
+        if (val < 0 || val > 1) return EINVAL;
+        if (val && !(a & (1u << 17))) return ENOTSUP;
+        __atomic_store_n(&gEppValid, val, __ATOMIC_RELEASE);
         bumpGen();
     }
     (void)arg1; (void)arg2;
@@ -1371,7 +1403,8 @@ static int sysctlEdpHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struc
     int off = 0;
     char t[160];
     static const uint32_t msrs[] = { 0x601, 0x603, 0x606, 0x615, 0x638, 0x63A, 0x640, 0x642, 0x64F, 0x65C,
-                                     0x6B0, 0x6B1, 0x1B0, 0x1B1, 0x19C };
+                                     0x6B0, 0x6B1, 0x1B0, 0x1B1, 0x19C,
+                                     0x1AD, 0x1AE, 0x650, 0x651, 0x620, 0x1A0, 0x1FC, 0x772, 0x774 };   // 1.2.4: turbo tables
     ap(buf, kLen, &off, "MSR:");
     for (uint32_t m : msrs) {
         uint32_t lo = 0, hi = 0;
@@ -2128,7 +2161,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     uint32_t plLock = static_cast<uint32_t>((pl610 >> 63) & 1u);
 
     int off = snprintf(buf, 8192,
-        "v1.2.3-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu"
+        "v1.2.4-hp hooked=%u active=%u enable=%d desired_zero=%d per_core=%d epp_ovr=%d max_floor=%d xcpm_hwp=%d pcore_hi=%u nom_max=%u calls=%llu req_fix=%llu pkg_fix=%llu enforce_fix=%llu gen=%u lazy=%llu"
         " pebias=%d pe_state=%d floorP=%d floorE=%d epb=%d pe_floor=%llu pe_yield=%llu\n"
         "HWP_PKG=0x%08llx(min=%u,max=%u,des=%u,epp=0x%02x) MSR_610=0x%016llx(PL1=%uW,PL2=%uW,lock=%u)\n"
         "POWER_CTL(1FC)=0x%llx PKG_THERM(1B1)=0x%llx LIMIT_REASONS(64F)=0x%llx\n",
@@ -2221,7 +2254,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
         // mach_absolute_time is ns on x86 (timebase 1/1)
         unsigned long long ageMs = (seen && now > seen) ? (now - seen) / 1000000ULL : 0ULL;
         off += snprintf(buf + off, static_cast<size_t>(8192 - off),
-            "CPU%02d[%s apic=%02u]: cap(hi=%u,g=%u,e=%u,lo=%u,r100=%u) req(min=%u,max=%u,des=%u,epp=0x%02x,pkg=%u) age=%llums%s\n",
+            "CPU%02d[%s apic=%02u]: cap(hi=%u,g=%u,e=%u,lo=%u,r100=%u) req(min=%u,max=%u,des=%u,epp=0x%02x,pkg=%u,v=%02x) age=%llums%s\n",
             i, kind, c.apicId,
             c.highest, c.guaranteed, c.efficient, c.lowest, c.maxRatio100Mhz,
             static_cast<unsigned>(r & 0xFFu),
@@ -2229,6 +2262,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
             static_cast<unsigned>((r >> 16) & 0xFFu),
             static_cast<unsigned>((r >> 24) & 0xFFu),
             static_cast<unsigned>((r >> 42) & 1u),
+            static_cast<unsigned>((r >> 59) & 0x1Fu),
             seen ? ageMs : 0ULL,
             seen ? (__atomic_load_n(&c.seenGen, __ATOMIC_RELAXED) == gen ? "" : " (pending)") : " (no hook call yet)");
     }
@@ -2239,7 +2273,7 @@ static int sysctlStatusHandler(struct sysctl_oid *oidp, void *arg1, int arg2, st
     return err;
 }
 
-static int gVersion = 123;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
+static int gVersion = 124;   // debug.hphwp.version: lets scripts check they talk to the rendezvous-free build
 
 SYSCTL_NODE(_debug, OID_AUTO, hphwp, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
             "Arrow Lake-H XCPM HWP unit scaling fix");
@@ -2259,6 +2293,10 @@ SYSCTL_PROC(_debug_hphwp, OID_AUTO, epp_override,
             CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlEppOverrideHandler, "I",
             "-1 = preserve XCPM/CPUFriend EPP, 0..255 = live override EPP");
+SYSCTL_PROC(_debug_hphwp, OID_AUTO, epp_valid,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlEppValidHandler, "I",
+            "1.2.4: 1 = set EPP_Valid (0x774 bit 60) so epp_override beats the package EPP, 0 = as 1.2.3 (default)");
 SYSCTL_PROC(_debug_hphwp, OID_AUTO, pebias,
             CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlPeBiasHandler, "I",
@@ -2272,7 +2310,7 @@ SYSCTL_PROC(_debug_hphwp, OID_AUTO, max_floor,
             nullptr, 0, sysctlMaxFloorHandler, "I",
             "1 = raise per-core HWP max below the core's highest to highest (drops XCPM per-core caps)");
 SYSCTL_INT(_debug_hphwp, OID_AUTO, version, CTLFLAG_RD | CTLFLAG_LOCKED, &gVersion, 0,
-           "123 = 1.2.3-hp (pebias yields to XCPM perf requests + debug.hphwp.pebias; 1.2.2 pebias; 1.2.1 unplug recorder, dcfast; 1.2.0 pl3/pl4/bdprochot; 1.1.9 sleep quiesce; no runtime mp_rendezvous; PSys + MMIO RAPL + E2/cTDP/D-state readout, psys_pl, mmio_pl1/2, msr_pl1/2, d3_unused, edp, dc_pl4)");
+           "124 = 1.2.4-hp (epp_valid, turbo tables in edp; 1.2.3 pebias yields to XCPM perf requests + debug.hphwp.pebias; 1.2.2 pebias; 1.2.1 unplug recorder, dcfast; 1.2.0 pl3/pl4/bdprochot; 1.1.9 sleep quiesce; no runtime mp_rendezvous; PSys + MMIO RAPL + E2/cTDP/D-state readout, psys_pl, mmio_pl1/2, msr_pl1/2, d3_unused, edp, dc_pl4)");
 SYSCTL_PROC(_debug_hphwp, OID_AUTO, psys_pl,
             CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlPsysHandler, "I",
@@ -2362,6 +2400,7 @@ static void registerSysctlsOnce() {
     sysctl_register_oid(&sysctl__debug_hphwp_unplug);
     sysctl_register_oid(&sysctl__debug_hphwp_unplug_arm);
     sysctl_register_oid(&sysctl__debug_hphwp_pebias);
+    sysctl_register_oid(&sysctl__debug_hphwp_epp_valid);
     gSysctlRegistered = true;
 }
 
